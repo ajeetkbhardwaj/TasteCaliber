@@ -15,6 +15,12 @@ export const TASTE_CATEGORIES = [
 export type CanonicalTasteCategory = (typeof TASTE_CATEGORIES)[number];
 export type TasteCategory = string;
 
+export interface DomainConflictAxis {
+  axis: string;
+  sideA: string;
+  sideB: string;
+}
+
 export interface DomainPack {
   id: string;
   slug: string;
@@ -22,6 +28,7 @@ export interface DomainPack {
   description: string;
   keywords: string[];
   fileExtensions: string[];
+  conflictAxes?: DomainConflictAxis[];
   isBuiltin: boolean;
   createdAt: string;
   updatedAt: string;
@@ -121,6 +128,8 @@ export interface TasteLearning {
   evidenceCount: number;
   conflictsWithId: string | null;
   tags?: string[];
+  embedding?: number[] | null;
+  effectiveConfidence?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -337,6 +346,9 @@ export interface PatchViolation {
   ruleText: string;
   confidence: number;
   reason: string;
+  line?: number;
+  column?: number;
+  excerpt?: string;
 }
 
 export interface PatchVerificationResult {
@@ -344,6 +356,18 @@ export interface PatchVerificationResult {
   checkedRulesCount: number;
   violations: PatchViolation[];
   warnings: PatchViolation[];
+  coverage?: {
+    automaticallyChecked: number;
+    advisoryOnly: number;
+    checkedRuleIds: string[];
+    advisoryRuleIds: string[];
+  };
+  scannedMetrics?: {
+    totalLines: number;
+    codeLines: number;
+    commentLines: number;
+    maxBraceNesting: number;
+  };
   relevantMicroSkills: Array<{
     id: string;
     category: MicroSkillCategory;
@@ -351,6 +375,26 @@ export interface PatchVerificationResult {
     factText: string;
   }>;
   summary: string;
+}
+
+export interface ParsedRuleCandidate {
+  rawText: string;
+  sourceFormat: 'skill-md' | 'agents-md' | 'claude-md' | 'cursorrules' | 'plain';
+  preferredCategory?: string;
+  tags: string[];
+  kind: 'rule' | 'micro-skill';
+  triggerPattern?: string;
+}
+
+export interface SkillExportBundle {
+  skillName: string;
+  skillMarkdown: string;
+  agentsSectionMarkdown: string;
+  targetPaths: string[];
+  ruleCount: number;
+  enforcedCount: number;
+  microSkillCount: number;
+  estimatedTokens: number;
 }
 
 export interface PipelineStepTrace {

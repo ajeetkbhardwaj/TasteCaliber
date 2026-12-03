@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { DatabaseSync } from 'node:sqlite';
@@ -25,6 +27,7 @@ import {
   archiveOrDeleteLearning,
   bootstrapTasteFromSnippets,
   editLearning,
+  importRulesFromDocument,
   processTasteSignal,
   pushOrPullPackages,
   resolveLearningConflict,
@@ -32,6 +35,7 @@ import {
 } from './pipeline.ts';
 import { activateProviderRole } from './providers.ts';
 import { estimateTokens, selectBudgetedLearnings } from '../src/engine/economics.ts';
+import { compileAgentSkillBundle } from '../src/engine/skillsBridge.ts';
 import {
   compileTasteMarkdown,
   normalizeCategorySlug,
@@ -66,7 +70,7 @@ function mcpError(message: string, recoveryHint?: string) {
 export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | 'stdio' = 'http'): McpServer {
   const server = new McpServer({
     name: 'tastecaliber-mcp',
-    version: '1.1.0',
+    version: '1.2.0',
   });
 
   // 1. taste_get_context — token-true, file & task-aware context + verified micro-skills
@@ -132,6 +136,10 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
           .optional()
           .default('MCP Coding Agent')
           .describe('Client agent name for telemetry tracking.'),
+        workspaceId: z
+          .string()
+          .optional()
+          .describe('Optional workspace/team namespace filter for multi-repo isolation.'),
       },
     },
     async ({
@@ -145,9 +153,10 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
       includeMicroSkills,
       responseFormat,
       agentName,
+      workspaceId,
     }) => {
       recordAgentTouch(db, agentName, transportKind);
-      const learnings = listLearnings(db);
+      const learnings = listLearnings(db, workspaceId ? { namespace: workspaceId } : undefined);
       const microSkills = listMicroSkills(db);
       const customDomains = listDomainPacks(db);
 
@@ -251,7 +260,7 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
     {
       title: 'Record Preference Signal',
       description:
-        'Run the 4-step TasteCaliber pipeline (1: Input extraction, 2: taste-1 classification & symbolic conflict lock, 3: Markdown sync, 4: WAL SQLite persistence) with failure-loop intervention.',
+        'Run the 4-step TasteCaliber pipeline (1: Input extraction, 2: Taste classification & symbolic conflict lock, 3: Markdown sync, 4: WAL SQLite persistence) with failure-loop intervention.',
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -272,16 +281,18 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
           .describe('Optional category/domain slug override (e.g. python, devops, writing, typescript).'),
         tags: z.array(z.string()).optional().describe('Optional semantic tags for retrieval.'),
         scope: z.enum(['project', 'global', 'remote']).optional().default('project').describe('Target storage scope.'),
+        workspaceId: z.string().optional().describe('Optional workspace/team namespace for isolated storage.'),
         agentName: z.string().optional().default('MCP Coding Agent').describe('Client agent name.'),
       },
     },
-    async ({ signalType, rawInput, diffBefore, diffAfter, filePath, category, tags, scope, agentName }) => {
+    async ({ signalType, rawInput, diffBefore, diffAfter, filePath, category, tags, scope, workspaceId, agentName }) => {
       try {
         const trace = await processTasteSignal(db, {
           sourceAgent: agentName,
           transport: transportKind,
           signalType,
           scope,
+          workspaceId,
           filePath,
           category,
           tags,
@@ -335,12 +346,13 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
         status: z.enum(['all', 'enforced', 'hint', 'conflicted', 'archived']).optional().default('all'),
         search: z.string().optional().describe('Keyword search across rule text, rationale, category, and tags.'),
         minConfidence: z.number().min(0).max(1).optional().describe('Minimum calibrated confidence [0..1].'),
+        workspaceId: z.string().optional().describe('Optional workspace/team namespace filter.'),
         agentName: z.string().optional().describe('Optional client agent name for telemetry.'),
       },
     },
-    async ({ scope, category, status, search, minConfidence, agentName }) => {
+    async ({ scope, category, status, search, minConfidence, workspaceId, agentName }) => {
       if (agentName) recordAgentTouch(db, agentName, transportKind);
-      const items = listLearnings(db, { scope, category, status, search, minConfidence });
+      const items = listLearnings(db, { scope, category, status, search, minConfidence, namespace: workspaceId });
       const out = JSON.stringify({ count: items.length, learnings: items }, null, 2);
       recordToolUsage(db, 'taste_query_learnings', estimateTokens(out));
       return { content: [{ type: 'text', text: out }] };
@@ -459,12 +471,13 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
         fromScope: z.enum(['project', 'global', 'remote']),
         toScope: z.enum(['project', 'global', 'remote']),
         overwrite: z.boolean().optional().default(false),
+        workspaceId: z.string().optional().describe('Optional workspace/team namespace filter.'),
         agentName: z.string().optional(),
       },
     },
-    async ({ action, fromScope, toScope, overwrite, agentName }) => {
+    async ({ action, fromScope, toScope, overwrite, workspaceId, agentName }) => {
       if (agentName) recordAgentTouch(db, agentName, transportKind);
-      const summary = pushOrPullPackages(db, action, fromScope as TasteScope, toScope as TasteScope, overwrite);
+      const summary = pushOrPullPackages(db, action, fromScope as TasteScope, toScope as TasteScope, overwrite, workspaceId);
       const out = JSON.stringify(summary, null, 2);
       recordToolUsage(db, 'taste_push_pull', estimateTokens(out));
       return { content: [{ type: 'text', text: out }] };
@@ -590,15 +603,17 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
         text: z.string().min(10).describe('Multiline guidelines, bullets, or notes to ingest (max 12 rules per call).'),
         filePath: z.string().optional().describe('Optional representative file path for domain classification.'),
         scope: z.enum(['project', 'global', 'remote']).optional().default('project'),
+        workspaceId: z.string().optional().describe('Optional workspace/team namespace for multi-repo isolation.'),
         agentName: z.string().optional().default('MCP Bootstrap'),
       },
     },
-    async ({ text, filePath, scope, agentName }) => {
+    async ({ text, filePath, scope, workspaceId, agentName }) => {
       recordAgentTouch(db, agentName, transportKind);
       const res = await bootstrapTasteFromSnippets(db, {
         text,
         filePath,
         scope,
+        workspaceId,
         sourceAgent: agentName,
       });
       const out = JSON.stringify(res, null, 2);
@@ -803,12 +818,13 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
         filePath: z.string().optional().describe('Target file path for context and micro-skill matching.'),
         taskQuery: z.string().optional().describe('Short description of the task being completed.'),
         scope: z.enum(['all', 'project', 'global', 'remote']).optional().default('all'),
+        workspaceId: z.string().optional().describe('Optional workspace/team namespace filter.'),
         agentName: z.string().optional().default('MCP Coding Agent'),
       },
     },
-    async ({ code, filePath, taskQuery, scope, agentName }) => {
+    async ({ code, filePath, taskQuery, scope, workspaceId, agentName }) => {
       recordAgentTouch(db, agentName, transportKind);
-      const learnings = listLearnings(db, { scope });
+      const learnings = listLearnings(db, { scope, namespace: workspaceId });
       const microSkills = listMicroSkills(db, { scope });
       const report = verifyPatchAgainstTaste({
         code,
@@ -829,7 +845,7 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
     {
       title: 'Register or Extend Custom Domain Pack',
       description:
-        'Register or update a custom category/domain pack (e.g. rust, kubernetes, legal-review, email, customer-support) with keywords and file extensions so taste-1 classifies and boosts any daily-task domain.',
+        'Register or update a custom category/domain pack (e.g. rust, kubernetes, legal-review, email, customer-support) with keywords, file extensions, and custom opposing conflict axes so Taste classifies and protects any daily-task domain.',
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -846,14 +862,136 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
           .optional()
           .default([])
           .describe('Matching file extensions or path suffixes (e.g. [".rs", ".toml"]).'),
+        conflictAxes: z
+          .array(
+            z.union([
+              z.tuple([z.string(), z.string()]),
+              z.object({
+                axis: z.string().optional(),
+                sideA: z.string(),
+                sideB: z.string(),
+              }),
+            ]),
+          )
+          .optional()
+          .default([])
+          .describe('Optional domain-specific opposing conflict pairs [sideA, sideB] stored persistently.'),
         agentName: z.string().optional(),
       },
     },
-    async ({ slug, label, description, keywords, fileExtensions, agentName }) => {
+    async ({ slug, label, description, keywords, fileExtensions, conflictAxes, agentName }) => {
       if (agentName) recordAgentTouch(db, agentName, transportKind);
-      const res = upsertDomainPack(db, { slug, label, description, keywords, fileExtensions });
+      const normalizedAxes = conflictAxes.map((item) =>
+        Array.isArray(item)
+          ? item
+          : { axis: item.axis || `${item.sideA} vs ${item.sideB}`, sideA: item.sideA, sideB: item.sideB },
+      );
+      const res = upsertDomainPack(db, {
+        slug,
+        label,
+        description,
+        keywords,
+        fileExtensions,
+        conflictAxes: normalizedAxes,
+      });
       const out = JSON.stringify(res, null, 2);
       recordToolUsage(db, 'taste_register_domain', estimateTokens(out));
+      return { content: [{ type: 'text', text: out }] };
+    },
+  );
+
+  // 19. taste_import_rules — bidirectional import from SKILL.md, AGENTS.md, CLAUDE.md, .cursorrules, or .mdc
+  server.registerTool(
+    'taste_import_rules',
+    {
+      title: 'Import Rules from SKILL.md / AGENTS.md / CursorRules',
+      description:
+        'Parse an existing SKILL.md, AGENTS.md, CLAUDE.md, .cursorrules, or .mdc document and ingest extracted rules and CLI micro-skills into TasteCaliber.',
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        content: z.string().min(8).describe('Raw markdown or rules text from SKILL.md, AGENTS.md, CLAUDE.md, or .cursorrules.'),
+        fileName: z.string().optional().describe('Original filename (e.g. .cursorrules, CLAUDE.md, SKILL.md) for format detection.'),
+        defaultCategory: z.string().optional().describe('Fallback category slug if a bullet lacks domain keywords.'),
+        scope: z.enum(['project', 'global', 'remote']).optional().default('project'),
+        workspaceId: z.string().optional().describe('Optional workspace/team namespace for multi-repo isolation.'),
+        agentName: z.string().optional().default('Skill Bridge Importer'),
+      },
+    },
+    async ({ content, fileName, defaultCategory, scope, workspaceId, agentName }) => {
+      recordAgentTouch(db, agentName, transportKind);
+      const res = await importRulesFromDocument(db, {
+        content,
+        fileName,
+        defaultCategory,
+        scope,
+        workspaceId,
+        sourceAgent: agentName,
+      });
+      const out = JSON.stringify(res, null, 2);
+      recordToolUsage(db, 'taste_import_rules', estimateTokens(out));
+      return { content: [{ type: 'text', text: out }] };
+    },
+  );
+
+  // 20. taste_export_skill — compile & optionally write agentskills.io SKILL.md + AGENTS.md
+  server.registerTool(
+    'taste_export_skill',
+    {
+      title: 'Export Agentskills.io SKILL.md & AGENTS.md Bundle',
+      description:
+        'Compile active TasteCaliber rules and verified micro-skills into an agentskills.io-compliant SKILL.md skill package and AGENTS.md block. Optionally writes .agents/skills/<name>/SKILL.md to disk.',
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        skillName: z.string().optional().default('tastecaliber-rules').describe('Kebab-case skill folder name (default: tastecaliber-rules).'),
+        scope: z.enum(['all', 'project', 'global', 'remote']).optional().default('all'),
+        categories: z.array(z.string()).optional().describe('Optional category slugs to include.'),
+        workspaceId: z.string().optional().describe('Optional workspace/team namespace filter.'),
+        maxTokens: z.number().min(200).max(4000).optional().default(1200).describe('Token budget for exported SKILL.md.'),
+        writeToDisk: z.boolean().optional().default(false).describe('If true, writes .agents/skills/<skillName>/SKILL.md in the workspace.'),
+        agentName: z.string().optional().default('Skill Bridge Exporter'),
+      },
+    },
+    async ({ skillName, scope, categories, workspaceId, maxTokens, writeToDisk, agentName }) => {
+      recordAgentTouch(db, agentName, transportKind);
+      const learnings = listLearnings(db, workspaceId ? { namespace: workspaceId } : undefined);
+      const microSkills = listMicroSkills(db);
+      const customDomains = listDomainPacks(db);
+
+      const bundle = compileAgentSkillBundle({
+        skillName,
+        scope,
+        categories,
+        maxTokens,
+        learnings,
+        microSkills,
+        customDomains,
+      });
+
+      const writtenPaths: string[] = [];
+      if (writeToDisk) {
+        const skillsBaseDir = path.resolve(process.cwd(), '.agents', 'skills');
+        const targetDir = path.resolve(skillsBaseDir, bundle.skillName);
+        if (!targetDir.startsWith(skillsBaseDir + path.sep)) {
+          return mcpError('Invalid skillName target path.');
+        }
+        fs.mkdirSync(targetDir, { recursive: true });
+        const targetFile = path.join(targetDir, 'SKILL.md');
+        fs.writeFileSync(targetFile, bundle.skillMarkdown, 'utf8');
+        writtenPaths.push(path.relative(process.cwd(), targetFile));
+      }
+
+      const out = JSON.stringify({ bundle, writtenPaths }, null, 2);
+      recordToolUsage(db, 'taste_export_skill', estimateTokens(out));
       return { content: [{ type: 'text', text: out }] };
     },
   );
@@ -1069,7 +1207,7 @@ export function createTasteMcpServer(db: DatabaseSync, transportKind: 'http' | '
             role: 'user',
             content: {
               type: 'text',
-              text: `Before executing this task: "${task}", strictly obey these enforced preferences from taste-1:\n\n${rules}`,
+              text: `Before executing this task: "${task}", strictly obey these enforced preferences from Taste:\n\n${rules}`,
             },
           },
         ],

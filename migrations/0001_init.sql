@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS learnings (
   evidence_count INTEGER NOT NULL DEFAULT 1,
   conflicts_with_id TEXT,
   tags TEXT NOT NULL DEFAULT '[]',
+  embedding_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -130,6 +131,7 @@ CREATE TABLE IF NOT EXISTS domain_packs (
   description TEXT NOT NULL,
   keywords_json TEXT NOT NULL DEFAULT '[]',
   file_extensions_json TEXT NOT NULL DEFAULT '[]',
+  conflict_axes_json TEXT NOT NULL DEFAULT '[]',
   is_builtin INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL

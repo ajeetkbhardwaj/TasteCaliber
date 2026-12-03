@@ -9,7 +9,7 @@
 
 TasteCaliber combines two complementary disciplines into a single Model Context Protocol (MCP) server backed by local WAL-mode SQLite (`data/taste.db`) and `.tastecaliber/taste/` markdown artifacts:
 
-1. **Persistent Coding Taste & Meta-NeuroSymbolic Calibration (`taste-1`)**:
+1. **Persistent Coding Taste & Meta-NeuroSymbolic Calibration (Taste)**:
    - Captures explicit developer instructions, accept/reject feedback, and code diffs.
    - Separates LLM phrasing extraction (via local Ollama/LM Studio, NVIDIA NIM ultra-fast endpoints, or OpenRouter free models) from deterministic symbolic safety checks and Meta-RL confidence updates.
 2. **Token Economics & Failure-Loop Control (Inspired by `microsoft/TokenEconomizer`)**:
@@ -26,11 +26,11 @@ TasteCaliber combines two complementary disciplines into a single Model Context 
          |  Streamable HTTP (POST /mcp)        |  Stdio (mcp-stdio.ts)
          v                                     v
 +-------------------------------------------------------------------+
-| TasteCaliber MCP Server (18 Annotated Tools · 6 Resources · 2 Prompts) |
-|  - taste_get_context (filePath + taskQuery + maxTokens + responseFormat) |
-|  - taste_verify_patch (deterministic pre-flight code/diff validator)    |
-|  - taste_record_signal (+ loop guard) & taste_register_domain         |
-|  - taste_record_micro_skill / taste_get_economics (pruning snippet)    |
+| TasteCaliber MCP Server (20 Annotated Tools · 6 Resources · 2 Prompts) |
+|  - taste_get_context (hybrid semantic + decay + maxTokens)             |
+|  - taste_verify_patch (comment/string-safe scanner + line/col metrics)  |
+|  - taste_record_signal (+ loop guard), taste_register_domain (+ axes)   |
+|  - taste_import_rules / taste_export_skill (SKILL.md / AGENTS.md bridge) |
 +-------------------------------------------------------------------+
          |                                     |
          v                                     v
@@ -56,7 +56,7 @@ TasteCaliber combines two complementary disciplines into a single Model Context 
 
 ### Phase 1 — Core MCP Server, Dual Transport, SQLite & Neuro-Symbolic Pipeline (Complete)
 - Local SQLite schema (`packages`, `learnings`, `signals`, `rl_episodes`, `providers`, `settings`, `agent_connections`) in WAL mode with parameterized queries.
-- 4-step pipeline: Step 1 LLM/deterministic extraction -> Step 2 `taste-1` classifier & comparison-safe conflict lock -> Step 3 Markdown synthesis -> Step 4 `.tastecaliber/taste/taste.md` sync.
+- 4-step pipeline: Step 1 LLM/deterministic extraction -> Step 2 Taste classifier & comparison-safe conflict lock -> Step 3 Markdown synthesis -> Step 4 `.tastecaliber/taste/taste.md` sync.
 - Multi-provider fallback chain supporting NVIDIA NIM fast models (`meta/llama-3.1-8b-instruct`, `nvidia/llama-3.1-nemotron-nano-8b-v1`, `qwen/qwen2.5-coder-32b-instruct`), local Ollama/LM Studio, and OpenRouter free tiers.
 - Streamable HTTP (`/mcp`) and Stdio (`mcp-stdio.ts`) verified concurrently with OpenCode and Claude Code.
 
@@ -65,7 +65,8 @@ TasteCaliber combines two complementary disciplines into a single Model Context 
 - **Repository & Workflow Micro-Skills**: Captures operational facts (`corroborations >= 2` promotes `candidate -> verified`) across coding and daily workflows for turn-1 token savings.
 - **Failure-Loop Guard & Pre-Flight Patch Verifier**: Detects `3+` corrective churn signals (`detectFailureLoop`) and exposes `taste_verify_patch` so agents validate code/diffs before writing.
 - **Extensible Taxonomy & Domain Packs**: Opens `TasteCategory` beyond the 11 canonical starter facets to custom slugs + semantic `tags` + `domain_packs` (`taste_register_domain`) + universal behavioral conflict axes (`verbosity`, `autonomy`, `output-format`).
-- **MCP Ergonomics & Edge Parity**: Adds `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) across all 18 tools, `isError` recovery guidance, dynamic `ResourceTemplate`s (`taste://category/{category}`, `taste://micro-skills/{category}`), optional `TASTE_API_TOKEN` Bearer auth, and full 18-tool parity in `worker.ts`.
+- **MCP Ergonomics & Edge Parity**: Adds `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) across all 20 tools, `isError` recovery guidance, dynamic `ResourceTemplate`s (`taste://category/{category}`, `taste://micro-skills/{category}`), optional `TASTE_API_TOKEN` Bearer auth, and full 20-tool parity in `worker.ts`.
+- **Limitation Eliminations (`plan/04`)**: Adds hybrid semantic char-ngram + NIM/Ollama embeddings (`L1`), Ebbinghaus temporal confidence decay (`L2`), persistent domain `conflict_axes_json` (`L3`), comment/string-safe structural `codeScanner` (`L4`), full Edge LLM & D1 parity (`L5`), bidirectional `SKILL.md`/`AGENTS.md`/`.cursorrules` bridge (`L6`), and `workspaceId` namespace routing (`L7`).
 
 ### Phase 3 — Team Sync, CI Taste Gate & Commercial SaaS (Planned)
 - Organization namespaces, PostgreSQL/Turso multi-tenant sync gateway, and hosted SaaS workspace management.

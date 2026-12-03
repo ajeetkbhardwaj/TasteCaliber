@@ -11,7 +11,7 @@ To interoperate reliably with any coding agent, TasteCaliber adheres to all core
 1. **Standard Transport Support**:
    - **Streamable HTTP (`/mcp`)**: Accepts JSON-RPC 2.0 `POST` requests with `Accept: application/json, text/event-stream` and supports serverless/edge and persistent HTTP clients.
    - **Stdio (`mcp-stdio.ts`)**: Reads newline-delimited JSON-RPC 2.0 from `stdin` and writes responses strictly to `stdout`. All diagnostic logs must go to `stderr` so `stdout` stays valid JSON-RPC.
-2. **Capability Negotiation (`initialize`)**: Declares server name (`tastecaliber-mcp`), version (`1.0.0`), and active capabilities (`tools`, `resources`, `prompts`).
+2. **Capability Negotiation (`initialize`)**: Declares server name (`tastecaliber-mcp`), version (`1.2.0`), and active capabilities (`tools`, `resources`, `prompts`).
 3. **Typed Tool Input Validation**: Every tool defines a strict JSON Schema (generated from `zod`) so coding agents know exact enum values, required fields, and constraints before invoking.
 4. **Deterministic Structured Outputs**: Tools return standard MCP `{ content: [{ type: 'text', text: ... }] }` payloads with clear machine-parseable JSON alongside human-readable summaries.
 5. **Resource & Prompt Exposure**: Exposes read-only markdown profiles (`taste://profile/project`) and reusable prompt templates (`apply_coding_taste`) in addition to imperative tools.
@@ -33,6 +33,7 @@ Call before generating or reviewing code/text to load token-budgeted, file- and 
   - `includeHints`: `boolean` (default `true`)
   - `includeMicroSkills`: `boolean` (default `true`)
   - `responseFormat`: `'compact' | 'json' | 'both'` (default `'compact'` — omits redundant JSON dump so actual response tokens match `maxTokens`)
+  - `workspaceId`: optional workspace/team namespace filter for multi-repo isolation
   - `agentName`: `string` (default `'MCP Coding Agent'`)
 
 ### `taste_record_signal`
@@ -89,10 +90,16 @@ Edits rule text/rationale/category, archives an obsolete preference, or restores
 Explicitly corroborates or retires a repository micro-skill by `microSkillId`.
 
 ### `taste_verify_patch`
-Runs deterministic pre-flight compliance checks (`readOnlyHint: true`) on a proposed code snippet, diff, or text draft against active enforced/hint rules and returns matching verified micro-skills before writing files.
+Runs deterministic, comment- & string-safe pre-flight compliance checks (`readOnlyHint: true`) on a proposed code snippet, diff, or text draft against active enforced/hint rules, returning exact `{ line, column, excerpt }` violation coordinates, structural nesting metrics, and matching verified micro-skills before writing files.
 
 ### `taste_register_domain`
-Registers or extends a custom category/domain pack (`slug`, `label`, `description`, `keywords`, `fileExtensions`) in SQLite so `taste-1` classifies and boosts any language, stack, or daily workflow.
+Registers or extends a custom category/domain pack (`slug`, `label`, `description`, `keywords`, `fileExtensions`, and persistent `conflictAxes` opposing pairs `[sideA, sideB]`) in SQLite/D1 so Taste classifies, boosts, and guards contradictions in any language, stack, or daily workflow.
+
+### `taste_import_rules`
+Parses existing `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, or `.mdc` rule documents and ingests extracted rules & CLI command micro-skills into TasteCaliber (`project`/`global`/`remote` and optional `workspaceId`).
+
+### `taste_export_skill`
+Compiles active TasteCaliber enforced rules and verified micro-skills into a token-budgeted `agentskills.io`-compliant `SKILL.md` skill bundle plus a compact `AGENTS.md` block (with optional `writeToDisk: true` writing `.agents/skills/<name>/SKILL.md` locally).
 
 ---
 

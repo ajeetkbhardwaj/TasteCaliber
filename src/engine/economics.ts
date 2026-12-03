@@ -11,6 +11,7 @@ import type {
   ToolUsageStat,
   UnusedToolRecommendation,
 } from './types.ts';
+import { computeEffectiveConfidence, computeSemanticVector, cosineSimilarity } from './taste1.ts';
 
 export const MCP_SCHEMA_TOKENS_PER_TOOL = 165;
 
@@ -145,8 +146,11 @@ export function selectBudgetedLearnings(params: {
     return true;
   });
 
+  const queryVec = queryTerms.length > 0 ? computeSemanticVector(params.taskQuery ?? '') : null;
+
   const scored = filtered
     .map((l) => {
+      const { effectiveConfidence } = computeEffectiveConfidence(l);
       const statusWeight = l.status === 'enforced' ? 1.0 : l.status === 'conflicted' ? 0.85 : 0.45;
       const scopeWeight = l.scope === 'project' ? 0.25 : l.scope === 'global' ? 0.15 : 0.1;
       const fileBoost = matchedCategories.includes(l.category) ? 0.55 : 0;
@@ -157,9 +161,12 @@ export function selectBudgetedLearnings(params: {
         for (const term of queryTerms) {
           if (hay.includes(term)) hits++;
         }
-        taskBoost = Math.min(0.9, hits * 0.25);
+        const lexicalBoost = Math.min(0.65, hits * 0.22);
+        const ruleVec = l.embedding && l.embedding.length === queryVec?.length ? l.embedding : computeSemanticVector(`${l.category} ${l.ruleText} ${l.rationale}`);
+        const semanticCos = queryVec ? Math.max(0, cosineSimilarity(queryVec, ruleVec)) : 0;
+        taskBoost = lexicalBoost + semanticCos * 0.55;
       }
-      const score = statusWeight + scopeWeight + fileBoost + taskBoost + l.confidence * 0.5;
+      const score = statusWeight + scopeWeight + fileBoost + taskBoost + effectiveConfidence * 0.5;
       return { learning: l, score };
     })
     .sort((a, b) => b.score - a.score);
@@ -175,7 +182,11 @@ export function selectBudgetedLearnings(params: {
           const hay = `${m.category} ${m.triggerPattern} ${m.factText}`.toLowerCase();
           let relevance = Math.min(1.0, m.corroborations * 0.2);
           for (const t of queryTerms) {
-            if (hay.includes(t)) relevance += 0.65;
+            if (hay.includes(t)) relevance += 0.55;
+          }
+          if (queryVec) {
+            const msVec = computeSemanticVector(`${m.category} ${m.triggerPattern} ${m.factText}`);
+            relevance += Math.max(0, cosineSimilarity(queryVec, msVec)) * 0.65;
           }
           for (const pt of pathTerms) {
             if (hay.includes(pt)) relevance += 0.5;

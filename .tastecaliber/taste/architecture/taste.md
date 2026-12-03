@@ -1,7 +1,7 @@
 # Taste Profile: tastecaliber-core / architecture
 
 > Scope: project
-> Engine: taste-1 (Meta Neuro-Symbolic)
+> Engine: Taste (Meta Neuro-Symbolic)
 > Learnings: 1
 
 ## architecture

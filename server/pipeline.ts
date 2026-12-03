@@ -9,6 +9,7 @@ import type {
 } from '../src/engine/types.ts';
 import {
   classifyWithTaste1,
+  computeSemanticVector,
   extractTagsFromRule,
   findSimilarLearning,
   lintTasteMarkdown,
@@ -17,6 +18,7 @@ import {
   updateMetaRL,
 } from '../src/engine/taste1.ts';
 import {
+  ensureWorkspacePackage,
   getLearningById,
   getSettings,
   listDomainPacks,
@@ -26,9 +28,15 @@ import {
   recordAgentTouch,
   recordEconomicsEvent,
   syncAllPackageMarkdown,
+  upsertOrCorroborateMicroSkill,
 } from './db.ts';
+import { parseExternalSkillOrRulesDocument } from '../src/engine/skillsBridge.ts';
 import { detectFailureLoop } from '../src/engine/economics.ts';
-import { runStep1InputExtraction, runStep3OutputWriter } from './providers.ts';
+import {
+  computeRuleEmbeddingWithFallback,
+  runStep1InputExtraction,
+  runStep3OutputWriter,
+} from './providers.ts';
 
 export function isTasteLearningEnabled(db: DatabaseSync, scope: TasteScope): boolean {
   const settings = getSettings(db);
@@ -54,6 +62,7 @@ export async function processTasteSignal(
     rawInput: string;
     diffBefore?: string | null;
     diffAfter?: string | null;
+    workspaceId?: string | null;
   },
 ): Promise<PipelineStepTrace> {
   const sourceAgent = input.sourceAgent?.trim() || 'Workbench';
@@ -72,8 +81,10 @@ export async function processTasteSignal(
     signalType: input.signalType,
   });
 
-  // Step 2: taste-1 Meta Neuro-Symbolic Classifier
-  const existingLearnings = listLearnings(db);
+  // Step 2: Taste Meta Neuro-Symbolic Classifier
+  const existingLearnings = input.workspaceId?.trim()
+    ? listLearnings(db, { namespace: input.workspaceId })
+    : listLearnings(db);
   const customDomains = listDomainPacks(db);
   const step2 = classifyWithTaste1({
     extracted: step1,
@@ -86,6 +97,11 @@ export async function processTasteSignal(
     preferredCategory: input.category,
   });
 
+  const embeddingRes = await computeRuleEmbeddingWithFallback(
+    db,
+    `${step2.category} ${step1.candidateRule} ${step1.rationale}`,
+  );
+
   const recentSignals = listSignals(db, 12);
   const loopGuard = detectFailureLoop({
     filePath: input.filePath,
@@ -96,10 +112,11 @@ export async function processTasteSignal(
 
   const now = new Date().toISOString();
   const packages = listPackages(db);
-  const targetPkg =
-    packages.find((p) => p.scope === scope) ??
-    packages.find((p) => p.scope === 'project') ??
-    packages[0];
+  const targetPkg = input.workspaceId?.trim()
+    ? ensureWorkspacePackage(db, input.workspaceId, scope)
+    : packages.find((p) => p.scope === scope) ??
+      packages.find((p) => p.scope === 'project') ??
+      packages[0];
 
   const reward =
     input.signalType === 'accept'
@@ -178,6 +195,7 @@ export async function processTasteSignal(
     scope,
     existingLearnings,
     contradictsId: step2.contradictsId,
+    candidateEmbedding: embeddingRes.vector,
   });
 
   let savedLearning: TasteLearning;
@@ -265,8 +283,8 @@ export async function processTasteSignal(
       `INSERT INTO learnings (
         id, package_id, scope, category, rule_key, rule_text, rationale, confidence, status,
         reward_sum, accept_count, reject_count, kl_divergence, evidence_count, conflicts_with_id,
-        tags, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        tags, embedding_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       newId,
       targetPkg.id,
@@ -284,6 +302,7 @@ export async function processTasteSignal(
       1,
       step2.contradictsId,
       JSON.stringify(derivedTags),
+      JSON.stringify(embeddingRes.vector),
       now,
       now,
     );
@@ -474,11 +493,21 @@ export function editLearning(
       ? updates.tags.map((t) => normalizeCategorySlug(t)).filter(Boolean)
       : existing.tags ?? extractTagsFromRule(nextRule, null, nextCategory);
   const nextKey = normalizeRuleKey(nextRule);
+  const nextEmbedding = computeSemanticVector(`${nextCategory} ${nextRule}`);
   const now = new Date().toISOString();
 
   db.prepare(
-    `UPDATE learnings SET rule_text = ?, rationale = ?, category = ?, rule_key = ?, tags = ?, updated_at = ? WHERE id = ?`,
-  ).run(nextRule, nextRationale, nextCategory, nextKey, JSON.stringify(nextTags), now, learningId);
+    `UPDATE learnings SET rule_text = ?, rationale = ?, category = ?, rule_key = ?, tags = ?, embedding_json = ?, updated_at = ? WHERE id = ?`,
+  ).run(
+    nextRule,
+    nextRationale,
+    nextCategory,
+    nextKey,
+    JSON.stringify(nextTags),
+    JSON.stringify(nextEmbedding),
+    now,
+    learningId,
+  );
 
   const syncedFiles = syncAllPackageMarkdown(db);
   return {
@@ -581,6 +610,7 @@ export async function bootstrapTasteFromSnippets(
     text: string;
     filePath?: string;
     scope?: TasteScope;
+    workspaceId?: string;
     sourceAgent?: string;
   },
 ): Promise<{
@@ -603,6 +633,7 @@ export async function bootstrapTasteFromSnippets(
       sourceAgent: params.sourceAgent || 'Bootstrap (/learn-taste)',
       signalType: 'prompt',
       scope: params.scope ?? 'project',
+      workspaceId: params.workspaceId,
       filePath: params.filePath ?? null,
       rawInput: line,
     });
@@ -628,11 +659,17 @@ export function pushOrPullPackages(
   fromScope: TasteScope,
   toScope: TasteScope,
   overwrite = false,
+  workspaceId?: string,
 ): { added: number; updated: number; unchanged: number; syncedFiles: string[] } {
-  const sourceLearnings = listLearnings(db, { scope: fromScope }).filter((l) => l.status !== 'archived');
+  const nsFilter = workspaceId?.trim() || undefined;
+  const sourceLearnings = listLearnings(db, { scope: fromScope, namespace: nsFilter }).filter(
+    (l) => l.status !== 'archived',
+  );
   const targetPackages = listPackages(db);
-  const targetPkg = targetPackages.find((p) => p.scope === toScope) ?? targetPackages[0];
-  const targetLearnings = listLearnings(db, { scope: toScope });
+  const targetPkg = nsFilter
+    ? ensureWorkspacePackage(db, nsFilter, toScope)
+    : targetPackages.find((p) => p.scope === toScope) ?? targetPackages[0];
+  const targetLearnings = listLearnings(db, { scope: toScope, namespace: nsFilter });
 
   const now = new Date().toISOString();
   let added = 0;
@@ -640,7 +677,11 @@ export function pushOrPullPackages(
   let unchanged = 0;
 
   if (overwrite) {
-    db.prepare('DELETE FROM learnings WHERE scope = ?').run(toScope);
+    if (nsFilter) {
+      db.prepare('DELETE FROM learnings WHERE package_id = ?').run(targetPkg.id);
+    } else {
+      db.prepare('DELETE FROM learnings WHERE scope = ?').run(toScope);
+    }
   }
 
   for (const src of sourceLearnings) {
@@ -654,8 +695,8 @@ export function pushOrPullPackages(
         `INSERT INTO learnings (
           id, package_id, scope, category, rule_key, rule_text, rationale, confidence, status,
           reward_sum, accept_count, reject_count, kl_divergence, evidence_count, conflicts_with_id,
-          tags, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          tags, embedding_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         newId,
         targetPkg.id,
@@ -673,6 +714,7 @@ export function pushOrPullPackages(
         src.evidenceCount,
         null,
         JSON.stringify(src.tags ?? []),
+        JSON.stringify(src.embedding ?? computeSemanticVector(`${src.category} ${src.ruleText}`)),
         now,
         now,
       );
@@ -688,4 +730,74 @@ export function pushOrPullPackages(
 
   const syncedFiles = syncAllPackageMarkdown(db);
   return { added, updated, unchanged, syncedFiles };
+}
+
+export async function importRulesFromDocument(
+  db: DatabaseSync,
+  params: {
+    content: string;
+    fileName?: string | null;
+    defaultCategory?: string;
+    scope?: TasteScope;
+    workspaceId?: string;
+    sourceAgent?: string;
+  },
+): Promise<{
+  format: string;
+  processedCount: number;
+  learnedCount: number;
+  microSkillCount: number;
+  skippedNoise: number;
+  learned: TasteLearning[];
+  syncedFiles: string[];
+}> {
+  const parsed = parseExternalSkillOrRulesDocument({
+    content: params.content,
+    fileName: params.fileName,
+    defaultCategory: params.defaultCategory,
+  });
+
+  const learned: TasteLearning[] = [];
+  let microSkillCount = 0;
+  let skippedNoise = 0;
+
+  for (const cand of parsed.candidates) {
+    if (cand.kind === 'micro-skill') {
+      upsertOrCorroborateMicroSkill(db, {
+        scope: params.scope ?? 'project',
+        category: cand.preferredCategory || 'pattern',
+        triggerPattern: cand.triggerPattern || cand.rawText.slice(0, 48),
+        factText: cand.rawText,
+      });
+      microSkillCount++;
+      continue;
+    }
+
+    const trace = await processTasteSignal(db, {
+      sourceAgent: params.sourceAgent || `Import (${parsed.format})`,
+      signalType: 'prompt',
+      scope: params.scope ?? 'project',
+      workspaceId: params.workspaceId,
+      filePath: params.fileName ?? null,
+      category: cand.preferredCategory,
+      tags: cand.tags,
+      rawInput: cand.rawText,
+    });
+    if (trace.step2.isPreference) {
+      learned.push(trace.step4.learning);
+    } else {
+      skippedNoise++;
+    }
+  }
+
+  const syncedFiles = syncAllPackageMarkdown(db);
+  return {
+    format: parsed.format,
+    processedCount: parsed.candidates.length,
+    learnedCount: learned.length,
+    microSkillCount,
+    skippedNoise,
+    learned,
+    syncedFiles,
+  };
 }

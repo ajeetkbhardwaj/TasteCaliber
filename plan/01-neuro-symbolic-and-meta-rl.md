@@ -1,4 +1,4 @@
-# Plan 01 — Neuro-Symbolic `taste-1` Engine & Meta-RL Calibration
+# Plan 01 — Neuro-Symbolic Taste Engine & Meta-RL Calibration
 
 ## 1. Architectural Separation of Concerns
 Rather than relying on an uncalibrated black-box LLM prompt to store coding preferences, TasteCaliber splits ingestion into two distinct layers:
@@ -7,7 +7,7 @@ Rather than relying on an uncalibrated black-box LLM prompt to store coding pref
    - Converts noisy developer text, accept/reject notes, or before/after code diffs into a normalized `{ candidateRule, rationale, ruleKey, diffSummary }`.
    - Uses ultra-fast models (e.g., `meta/llama-3.1-8b-instruct` or local Ollama `qwen2.5-coder:7b`) with automatic fallback to `deterministicExtractSignal()` so latency stays predictable and offline mode always works.
 
-2. **Step 2 — Deterministic `taste-1` Neuro-Symbolic Classifier (`src/engine/taste1.ts`)**:
+2. **Step 2 — Deterministic Taste Neuro-Symbolic Classifier (`src/engine/taste1.ts`)**:
    - **Noise Filter**: Rejects non-preference chatter (`"looks good"`, `"thanks"`, `"ok"`) before polluting memory.
    - **Extensible Symbolic Taxonomy (`TASTE_CATEGORIES` + `domain_packs`)**: 11 canonical engineering categories (`typescript`, `architecture`, `cli`, `react`, `testing`, `database`, `error-handling`, `formatting`, `security`, `api`, `performance`) plus built-in universal daily-agent packs (`python`, `devops`, `writing`, `workflow`, `data`) and custom workspace slugs registered via `taste_register_domain` (with keywords, file extensions, and conflict axes), plus auto-extracted `tags`.
    - **Symbolic Polarity & Comparison-Safe Conflict Detection**:

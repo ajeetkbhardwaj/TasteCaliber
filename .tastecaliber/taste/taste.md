@@ -1,11 +1,13 @@
 # Taste Profile: tastecaliber-core
 
 > Scope: project
-> Engine: taste-1 (Meta Neuro-Symbolic)
-> Learnings: 8
+> Engine: Taste (Meta Neuro-Symbolic)
+> Learnings: 9
 
 ## typescript
 
+- [confidence: 0.94] [enforced] Prefer named exports and strict TypeScript return types on exported helpers
+  - Rationale: Prefer named exports and strict TypeScript return types on exported helpers (1 line(s) replaced by 1 line(s))
 - [confidence: 0.91] [enforced] Avoid explicit any in TypeScript; use unknown with narrow type guards or zod schemas
   - Rationale: Preserves end-to-end static safety across MCP tool boundaries.
 
@@ -28,6 +30,8 @@
 
 - [confidence: 0.79] [enforced] Always use semicolons at statement boundaries across TypeScript files
   - Rationale: Consistent ASI safety across multi-file edits.
+- [confidence: 0.61] [hint] Good or bad i don't know but lets have a bit anaysis of it
+  - Rationale: Good or bad i don't know but lets have a bit anaysis of it (1 line(s) replaced by 1 line(s))
 - [confidence: 0.54] [conflicted] Omit semicolons in frontend JSX components for cleaner diffs
   - Rationale: Observed in manual edit to JSX component return blocks.
 
@@ -35,8 +39,3 @@
 
 - [confidence: 0.78] [enforced] Prefer named exports over default exports in engine and service modules
   - Rationale: Enables reliable IDE refactoring and deterministic tree-shaking.
-
-## rust
-
-- [confidence: 0.69] [hint] Always avoid unwrap() in production Rust handlers and propagate errors with ?
-  - Rationale: Observed prompt signal in src/main.rs.

@@ -23,7 +23,7 @@ TasteCaliber sells **two measurable ROI pillars** to engineering leaders:
 
 | Tier | Price | Target | Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Solo Local (Open Core)** | **$0** (Apache-2.0) | Individual devs | Local SQLite WAL, Stdio + HTTP MCP, `taste-1` classifier, BYO Ollama/NVIDIA NIM/OpenRouter, Micro-Skills & Economics telemetry |
+| **Solo Local (Open Core)** | **$0** (Apache-2.0) | Individual devs | Local SQLite WAL, Stdio + HTTP MCP, Taste classifier, BYO Ollama/NVIDIA NIM/OpenRouter, Micro-Skills & Economics telemetry |
 | **Team Taste Hub** | **$19 / active dev / month** | Startups & Eng Teams (5–100 devs) | Hosted Cloudflare/Cloud remote MCP, shared Team Meta-RL aggregation, lead-engineer conflict resolution RBAC, GitHub PR Review Bot & CI Taste Gate |
 | **Enterprise VPC** | **Custom ($1,500+/mo)** | Regulated Orgs (FinTech, HealthTech) | Self-hosted Kubernetes/Docker Helm chart, SSO/SAML, immutable SOC2 audit log of agent rule adherence, air-gapped NVIDIA NIM enterprise inference, curated compliance packs |
 

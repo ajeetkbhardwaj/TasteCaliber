@@ -1,6 +1,6 @@
 # Model Providers & Local Inference Engines
 
-TasteCaliber only uses LLMs at **Step 1** (converting raw edits/diffs into structured signals) and **Step 3** (markdown synthesis). **Step 2 (`taste-1`) is never swapped for an LLM**—it runs locally with zero token cost.
+TasteCaliber only uses LLMs at **Step 1** (converting raw edits/diffs into structured signals) and **Step 3** (markdown synthesis). **Step 2 (Taste) is never swapped for an LLM**—it runs locally with zero token cost.
 
 ---
 

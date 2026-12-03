@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  DomainConflictAxis,
   DomainPack,
   EconomicsEvent,
   EconomicsEventType,
@@ -22,7 +23,7 @@ import type {
   ToolUsageStat,
 } from '../src/engine/types.ts';
 import { buildPrunedAllowlistConfig, recommendUnusedTools } from '../src/engine/economics.ts';
-import { compileTasteMarkdown, lintTasteMarkdown, normalizeCategorySlug } from '../src/engine/taste1.ts';
+import { compileTasteMarkdown, computeEffectiveConfidence, lintTasteMarkdown, normalizeCategorySlug } from '../src/engine/taste1.ts';
 
 export const ALL_MCP_TOOL_NAMES = [
   'taste_get_context',
@@ -43,6 +44,8 @@ export const ALL_MCP_TOOL_NAMES = [
   'taste_manage_micro_skill',
   'taste_verify_patch',
   'taste_register_domain',
+  'taste_import_rules',
+  'taste_export_skill',
 ];
 
 const DEFAULT_DB_PATH = process.env.TASTE_DB_PATH || path.resolve(process.cwd(), 'data', 'taste.db');
@@ -103,6 +106,7 @@ function initSchema(db: DatabaseSync): void {
       evidence_count INTEGER NOT NULL DEFAULT 1,
       conflicts_with_id TEXT,
       tags TEXT NOT NULL DEFAULT '[]',
+      embedding_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -202,6 +206,7 @@ function initSchema(db: DatabaseSync): void {
       description TEXT NOT NULL,
       keywords_json TEXT NOT NULL DEFAULT '[]',
       file_extensions_json TEXT NOT NULL DEFAULT '[]',
+      conflict_axes_json TEXT NOT NULL DEFAULT '[]',
       is_builtin INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -215,10 +220,18 @@ function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_economics_created ON economics_events(created_at DESC);
   `);
 
-  // Safe migration for existing SQLite databases created before `tags` column
+  // Safe migration for existing SQLite databases created before `tags` / `embedding_json` columns
   const cols = db.prepare(`PRAGMA table_info(learnings)`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === 'tags')) {
     db.exec(`ALTER TABLE learnings ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';`);
+  }
+  if (!cols.some((c) => c.name === 'embedding_json')) {
+    db.exec(`ALTER TABLE learnings ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]';`);
+  }
+
+  const domCols = db.prepare(`PRAGMA table_info(domain_packs)`).all() as Array<{ name: string }>;
+  if (!domCols.some((c) => c.name === 'conflict_axes_json')) {
+    db.exec(`ALTER TABLE domain_packs ADD COLUMN conflict_axes_json TEXT NOT NULL DEFAULT '[]';`);
   }
 
   // Safe migration if existing DB has closed CHECK constraint on micro_skills.category
@@ -704,6 +717,7 @@ export function syncAllPackageMarkdown(db: DatabaseSync): string[] {
     name: string;
     scope: TasteScope;
     category: string;
+    namespace: string;
   }>;
 
   const syncedFiles: string[] = [];
@@ -719,15 +733,28 @@ export function syncAllPackageMarkdown(db: DatabaseSync): string[] {
     });
     updatePkgMd.run(md, now, pkg.id);
 
-    // Write local .tastecaliber/taste files for project scope
+    // Write local .tastecaliber/taste files for project scope (isolate non-default namespaces)
     if (pkg.scope === 'project') {
-      const baseDir = path.resolve(process.cwd(), '.tastecaliber', 'taste');
+      const rootTasteDir = path.resolve(process.cwd(), '.tastecaliber', 'taste');
+      const ns = normalizeCategorySlug(pkg.namespace || 'local-studio');
+      const isDefaultNamespace = ns === 'local-studio' || ns === 'local';
+      const baseDir = isDefaultNamespace
+        ? rootTasteDir
+        : path.resolve(rootTasteDir, 'workspaces', ns);
+
+      if (!isDefaultNamespace && !baseDir.startsWith(rootTasteDir + path.sep)) {
+        continue;
+      }
+
       if (!fs.existsSync(baseDir)) {
         fs.mkdirSync(baseDir, { recursive: true });
       }
       const mainFile = path.join(baseDir, 'taste.md');
       fs.writeFileSync(mainFile, md, 'utf8');
-      syncedFiles.push('.tastecaliber/taste/taste.md');
+      const relPrefix = isDefaultNamespace
+        ? '.tastecaliber/taste'
+        : `.tastecaliber/taste/workspaces/${ns}`;
+      syncedFiles.push(`${relPrefix}/taste.md`);
 
       // Also write category-specific files
       const byCategory = new Map<TasteCategory, TasteLearning[]>();
@@ -738,7 +765,9 @@ export function syncAllPackageMarkdown(db: DatabaseSync): string[] {
         byCategory.set(l.category, arr);
       }
       for (const [cat, items] of byCategory.entries()) {
-        const catDir = path.join(baseDir, cat);
+        const cleanCat = normalizeCategorySlug(cat);
+        const catDir = path.resolve(baseDir, cleanCat);
+        if (!catDir.startsWith(baseDir + path.sep)) continue;
         if (!fs.existsSync(catDir)) {
           fs.mkdirSync(catDir, { recursive: true });
         }
@@ -749,7 +778,7 @@ export function syncAllPackageMarkdown(db: DatabaseSync): string[] {
         });
         const catFile = path.join(catDir, 'taste.md');
         fs.writeFileSync(catFile, catMd, 'utf8');
-        syncedFiles.push(`.tastecaliber/taste/${cat}/taste.md`);
+        syncedFiles.push(`${relPrefix}/${cleanCat}/taste.md`);
       }
     }
   }
@@ -764,40 +793,48 @@ export function listLearnings(
     category?: string;
     status?: string;
     packageId?: string;
+    namespace?: string;
     minConfidence?: number;
     search?: string;
   },
 ): TasteLearning[] {
-  let sql = 'SELECT * FROM learnings WHERE 1=1';
+  let sql = 'SELECT l.* FROM learnings l';
   const params: Array<string | number> = [];
 
+  if (filters?.namespace && filters.namespace.trim() && filters.namespace !== 'all') {
+    sql += ' INNER JOIN packages p ON p.id = l.package_id WHERE LOWER(p.namespace) = LOWER(?)';
+    params.push(filters.namespace.trim());
+  } else {
+    sql += ' WHERE 1=1';
+  }
+
   if (filters?.packageId) {
-    sql += ' AND package_id = ?';
+    sql += ' AND l.package_id = ?';
     params.push(filters.packageId);
   }
   if (filters?.scope && filters.scope !== 'all') {
-    sql += ' AND scope = ?';
+    sql += ' AND l.scope = ?';
     params.push(filters.scope);
   }
   if (filters?.category && filters.category !== 'all') {
-    sql += ' AND category = ?';
+    sql += ' AND l.category = ?';
     params.push(filters.category);
   }
   if (filters?.status && filters.status !== 'all') {
-    sql += ' AND status = ?';
+    sql += ' AND l.status = ?';
     params.push(filters.status);
   }
   if (typeof filters?.minConfidence === 'number') {
-    sql += ' AND confidence >= ?';
+    sql += ' AND l.confidence >= ?';
     params.push(filters.minConfidence);
   }
   if (filters?.search && filters.search.trim()) {
-    sql += ' AND (LOWER(rule_text) LIKE ? OR LOWER(rationale) LIKE ? OR LOWER(category) LIKE ? OR LOWER(tags) LIKE ?)';
+    sql += ' AND (LOWER(l.rule_text) LIKE ? OR LOWER(l.rationale) LIKE ? OR LOWER(l.category) LIKE ? OR LOWER(l.tags) LIKE ?)';
     const q = `%${filters.search.trim().toLowerCase()}%`;
     params.push(q, q, q, q);
   }
 
-  sql += ' ORDER BY confidence DESC, updated_at DESC';
+  sql += ' ORDER BY l.confidence DESC, l.updated_at DESC';
 
   const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
   return rows.map(mapLearningRow);
@@ -818,7 +855,51 @@ function parseJsonStringArray(raw: unknown): string[] {
   }
 }
 
+function parseJsonNumberArray(raw: unknown): number[] | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    return parsed.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+  } catch {
+    return null;
+  }
+}
+
+function parseConflictAxes(raw: unknown): DomainConflictAxis[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => {
+        if (Array.isArray(item) && item.length >= 2) {
+          return { axis: `${item[0]} vs ${item[1]}`, sideA: String(item[0]), sideB: String(item[1]) };
+        }
+        if (item && typeof item === 'object' && 'sideA' in item && 'sideB' in item) {
+          const obj = item as { axis?: string; sideA: string; sideB: string };
+          return { axis: String(obj.axis || `${obj.sideA} vs ${obj.sideB}`), sideA: String(obj.sideA), sideB: String(obj.sideB) };
+        }
+        return null;
+      })
+      .filter((x): x is DomainConflictAxis => Boolean(x && x.sideA && x.sideB));
+  } catch {
+    return [];
+  }
+}
+
 function mapLearningRow(r: Record<string, unknown>): TasteLearning {
+  const confidence = Number(r.confidence);
+  const status = r.status as TasteLearning['status'];
+  const evidenceCount = Number(r.evidence_count);
+  const updatedAt = String(r.updated_at);
+  const { effectiveConfidence } = computeEffectiveConfidence({
+    confidence,
+    status,
+    evidenceCount,
+    updatedAt,
+  });
+
   return {
     id: String(r.id),
     packageId: String(r.package_id),
@@ -827,17 +908,19 @@ function mapLearningRow(r: Record<string, unknown>): TasteLearning {
     ruleKey: String(r.rule_key),
     ruleText: String(r.rule_text),
     rationale: String(r.rationale),
-    confidence: Number(r.confidence),
-    status: r.status as TasteLearning['status'],
+    confidence,
+    status,
     rewardSum: Number(r.reward_sum),
     acceptCount: Number(r.accept_count),
     rejectCount: Number(r.reject_count),
     klDivergence: Number(r.kl_divergence),
-    evidenceCount: Number(r.evidence_count),
+    evidenceCount,
     conflictsWithId: r.conflicts_with_id ? String(r.conflicts_with_id) : null,
     tags: parseJsonStringArray(r.tags),
+    embedding: parseJsonNumberArray(r.embedding_json),
+    effectiveConfidence,
     createdAt: String(r.created_at),
-    updatedAt: String(r.updated_at),
+    updatedAt,
   };
 }
 
@@ -937,17 +1020,51 @@ export function getSettings(db: DatabaseSync): Record<string, string> {
   return out;
 }
 
-export function lintAllPackages(db: DatabaseSync): LintFileResult[] {
-  const packages = listPackages(db);
+export function lintAllPackages(db: DatabaseSync, namespace?: string): LintFileResult[] {
+  const packages = listPackages(db).filter((pkg) => {
+    if (!namespace || namespace === 'all') return true;
+    return pkg.namespace.toLowerCase() === namespace.trim().toLowerCase();
+  });
   return packages.map((pkg) => {
+    const ns = normalizeCategorySlug(pkg.namespace || 'local-studio');
+    const isDefaultNs = ns === 'local-studio' || ns === 'local';
     const fileLabel =
       pkg.scope === 'project'
-        ? '.tastecaliber/taste/taste.md'
+        ? isDefaultNs
+          ? '.tastecaliber/taste/taste.md'
+          : `.tastecaliber/taste/workspaces/${ns}/taste.md`
         : pkg.scope === 'global'
-          ? `~/.tastecaliber/taste/${pkg.category}/taste.md`
+          ? isDefaultNs
+            ? `~/.tastecaliber/taste/${pkg.category}/taste.md`
+            : `~/.tastecaliber/taste/workspaces/${ns}/${pkg.category}/taste.md`
           : `remote/${pkg.namespace}/${pkg.name}/taste.md`;
     return lintTasteMarkdown(fileLabel, pkg.markdownContent);
   });
+}
+
+export function listWorkspaces(
+  db: DatabaseSync,
+): Array<{ namespace: string; learningCount: number; scopes: TasteScope[] }> {
+  const packages = listPackages(db);
+  const byNs = new Map<string, { namespace: string; learningCount: number; scopes: Set<TasteScope> }>();
+
+  for (const pkg of packages) {
+    const ns = pkg.namespace || 'local-studio';
+    // Treat built-in 'global' and 'remote' namespace packages as shared scopes rather than repo workspaces unless explicitly targeted
+    if (pkg.id === 'pkg-global-ts' || pkg.id === 'pkg-remote-community') {
+      continue;
+    }
+    const existing = byNs.get(ns) ?? { namespace: ns, learningCount: 0, scopes: new Set<TasteScope>() };
+    existing.learningCount += pkg.learningCount;
+    existing.scopes.add(pkg.scope);
+    byNs.set(ns, existing);
+  }
+
+  return Array.from(byNs.values()).map((entry) => ({
+    namespace: entry.namespace,
+    learningCount: entry.learningCount,
+    scopes: Array.from(entry.scopes),
+  }));
 }
 
 export function recordAgentTouch(db: DatabaseSync, agentName: string, transport: 'http' | 'stdio'): void {
@@ -1072,19 +1189,19 @@ function seedEconomicsIfEmpty(db: DatabaseSync): void {
   const domainRow = db.prepare('SELECT COUNT(*) as cnt FROM domain_packs').get() as { cnt: number };
   if (domainRow.cnt === 0) {
     const insertDomain = db.prepare(`
-      INSERT INTO domain_packs (id, slug, label, description, keywords_json, file_extensions_json, is_builtin, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+      INSERT INTO domain_packs (id, slug, label, description, keywords_json, file_extensions_json, conflict_axes_json, is_builtin, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     `);
     const starters = [
-      ['dom-python', 'python', 'Python & ML', 'Python conventions, pytest, Pydantic, ruff, mypy, and uv/venv tooling', ['python', 'pytest', 'pydantic', 'fastapi', 'ruff', 'uv'], ['.py', '.pyi']],
-      ['dom-devops', 'devops', 'DevOps & Cloud', 'Docker, Kubernetes, Terraform, Wrangler, CI/CD, and deployment hygiene', ['docker', 'kubernetes', 'terraform', 'wrangler', 'ci/cd', 'deploy'], ['.tf', '.yml', '.yaml', 'dockerfile']],
-      ['dom-writing', 'writing', 'Docs & Communication', 'Markdown structure, READMEs, changelogs, emails, and concise executive summaries', ['markdown', 'readme', 'summary', 'bullet', 'concise', 'email', 'tone'], ['.md', '.mdx', '.txt']],
-      ['dom-workflow', 'workflow', 'Agent & Git Workflow', 'Commit formatting, PR reviews, confirmation gates, and daily task habits', ['git', 'commit', 'pull request', 'confirm', 'autonomous', 'checklist'], []],
-      ['dom-data', 'data', 'Data & Analytics', 'Dataframes, dbt, warehouses, notebooks, and ETL pipeline conventions', ['pandas', 'dataframe', 'dbt', 'warehouse', 'bigquery', 'etl'], ['.ipynb', '.csv', '.parquet']],
+      ['dom-python', 'python', 'Python & ML', 'Python conventions, pytest, Pydantic, ruff, mypy, and uv/venv tooling', ['python', 'pytest', 'pydantic', 'fastapi', 'ruff', 'uv'], ['.py', '.pyi'], [['unittest', 'pytest'], ['pip', 'uv']]],
+      ['dom-devops', 'devops', 'DevOps & Cloud', 'Docker, Kubernetes, Terraform, Wrangler, CI/CD, and deployment hygiene', ['docker', 'kubernetes', 'terraform', 'wrangler', 'ci/cd', 'deploy'], ['.tf', '.yml', '.yaml', 'dockerfile'], []],
+      ['dom-writing', 'writing', 'Docs & Communication', 'Markdown structure, READMEs, changelogs, emails, and concise executive summaries', ['markdown', 'readme', 'summary', 'bullet', 'concise', 'email', 'tone'], ['.md', '.mdx', '.txt'], [['bullet points', 'narrative prose']]],
+      ['dom-workflow', 'workflow', 'Agent & Git Workflow', 'Commit formatting, PR reviews, confirmation gates, and daily task habits', ['git', 'commit', 'pull request', 'confirm', 'autonomous', 'checklist'], [], []],
+      ['dom-data', 'data', 'Data & Analytics', 'Dataframes, dbt, warehouses, notebooks, and ETL pipeline conventions', ['pandas', 'dataframe', 'dbt', 'warehouse', 'bigquery', 'etl'], ['.ipynb', '.csv', '.parquet'], []],
     ] as const;
 
-    for (const [id, slug, label, desc, kws, exts] of starters) {
-      insertDomain.run(id, slug, label, desc, JSON.stringify(kws), JSON.stringify(exts), now, now);
+    for (const [id, slug, label, desc, kws, exts, axes] of starters) {
+      insertDomain.run(id, slug, label, desc, JSON.stringify(kws), JSON.stringify(exts), JSON.stringify(axes), now, now);
     }
   }
 }
@@ -1357,6 +1474,30 @@ export function getEconomicsSummary(db: DatabaseSync): EconomicsSummary {
   };
 }
 
+export function ensureWorkspacePackage(
+  db: DatabaseSync,
+  namespace: string,
+  scope: TasteScope = 'project',
+): TastePackage {
+  const cleanNs = normalizeCategorySlug(namespace || 'local-studio') || 'local-studio';
+  const existing = db
+    .prepare('SELECT * FROM packages WHERE LOWER(namespace) = LOWER(?) AND scope = ? LIMIT 1')
+    .get(cleanNs, scope) as Record<string, unknown> | undefined;
+  if (existing) {
+    return listPackages(db).find((p) => p.id === String(existing.id))!;
+  }
+
+  const now = new Date().toISOString();
+  const id = `pkg-${cleanNs}-${scope}-${Date.now()}`;
+  const name = `${cleanNs}-${scope}`;
+  db.prepare(
+    `INSERT INTO packages (id, name, scope, category, namespace, is_public, stars, downloads, markdown_content, updated_at)
+     VALUES (?, ?, ?, 'main', ?, 0, 0, 0, '', ?)`,
+  ).run(id, name, scope, cleanNs, now);
+
+  return listPackages(db).find((p) => p.id === id)!;
+}
+
 export function listDomainPacks(db: DatabaseSync): DomainPack[] {
   const rows = db.prepare('SELECT * FROM domain_packs ORDER BY is_builtin DESC, slug ASC').all() as Array<
     Record<string, unknown>
@@ -1368,6 +1509,7 @@ export function listDomainPacks(db: DatabaseSync): DomainPack[] {
     description: String(r.description),
     keywords: parseJsonStringArray(r.keywords_json),
     fileExtensions: parseJsonStringArray(r.file_extensions_json),
+    conflictAxes: parseConflictAxes(r.conflict_axes_json),
     isBuiltin: Boolean(r.is_builtin),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
@@ -1382,9 +1524,14 @@ export function upsertDomainPack(
     description?: string;
     keywords?: string[];
     fileExtensions?: string[];
+    conflictAxes?: Array<[string, string] | DomainConflictAxis>;
+    replace?: boolean;
   },
 ): { domainPack: DomainPack; created: boolean } {
   const slug = normalizeCategorySlug(input.slug);
+  if (!slug || slug.length < 2) {
+    throw new Error('Domain slug must contain at least 2 alphanumeric characters.');
+  }
   const now = new Date().toISOString();
   const existing = db.prepare('SELECT * FROM domain_packs WHERE slug = ?').get(slug) as
     | Record<string, unknown>
@@ -1392,19 +1539,46 @@ export function upsertDomainPack(
 
   const nextKeywords = Array.from(new Set((input.keywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean)));
   const nextExts = Array.from(new Set((input.fileExtensions ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean)));
+  const nextAxes: DomainConflictAxis[] = (input.conflictAxes ?? [])
+    .map((item) => {
+      if (Array.isArray(item) && item.length >= 2) {
+        return { axis: `${item[0]} vs ${item[1]}`, sideA: String(item[0]).trim(), sideB: String(item[1]).trim() };
+      }
+      if (item && typeof item === 'object' && 'sideA' in item && 'sideB' in item) {
+        return {
+          axis: String(item.axis || `${item.sideA} vs ${item.sideB}`),
+          sideA: String(item.sideA).trim(),
+          sideB: String(item.sideB).trim(),
+        };
+      }
+      return null;
+    })
+    .filter((x): x is DomainConflictAxis => Boolean(x && x.sideA && x.sideB));
 
   if (existing) {
-    const mergedKw = Array.from(new Set([...parseJsonStringArray(existing.keywords_json), ...nextKeywords]));
-    const mergedExt = Array.from(new Set([...parseJsonStringArray(existing.file_extensions_json), ...nextExts]));
+    const mergedKw = input.replace
+      ? nextKeywords
+      : Array.from(new Set([...parseJsonStringArray(existing.keywords_json), ...nextKeywords]));
+    const mergedExt = input.replace
+      ? nextExts
+      : Array.from(new Set([...parseJsonStringArray(existing.file_extensions_json), ...nextExts]));
+    const existingAxes = parseConflictAxes(existing.conflict_axes_json);
+    const mergedAxesMap = new Map<string, DomainConflictAxis>();
+    for (const ax of input.replace ? nextAxes : [...existingAxes, ...nextAxes]) {
+      mergedAxesMap.set(`${ax.sideA.toLowerCase()}|${ax.sideB.toLowerCase()}`, ax);
+    }
+    const mergedAxes = Array.from(mergedAxesMap.values());
+
     db.prepare(
       `UPDATE domain_packs
-       SET label = ?, description = ?, keywords_json = ?, file_extensions_json = ?, updated_at = ?
+       SET label = ?, description = ?, keywords_json = ?, file_extensions_json = ?, conflict_axes_json = ?, updated_at = ?
        WHERE slug = ?`,
     ).run(
       input.label.trim() || String(existing.label),
-      input.description?.trim() || String(existing.description),
+      input.description !== undefined ? input.description.trim() : String(existing.description),
       JSON.stringify(mergedKw),
       JSON.stringify(mergedExt),
+      JSON.stringify(mergedAxes),
       now,
       slug,
     );
@@ -1418,6 +1592,7 @@ export function upsertDomainPack(
         description: String(updated.description),
         keywords: parseJsonStringArray(updated.keywords_json),
         fileExtensions: parseJsonStringArray(updated.file_extensions_json),
+        conflictAxes: parseConflictAxes(updated.conflict_axes_json),
         isBuiltin: Boolean(updated.is_builtin),
         createdAt: String(updated.created_at),
         updatedAt: String(updated.updated_at),
@@ -1427,8 +1602,8 @@ export function upsertDomainPack(
 
   const id = `dom-${slug}-${Date.now()}`;
   db.prepare(
-    `INSERT INTO domain_packs (id, slug, label, description, keywords_json, file_extensions_json, is_builtin, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    `INSERT INTO domain_packs (id, slug, label, description, keywords_json, file_extensions_json, conflict_axes_json, is_builtin, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
   ).run(
     id,
     slug,
@@ -1436,6 +1611,7 @@ export function upsertDomainPack(
     input.description?.trim() || `Custom domain pack for ${slug}`,
     JSON.stringify(nextKeywords),
     JSON.stringify(nextExts),
+    JSON.stringify(nextAxes),
     now,
     now,
   );
@@ -1449,11 +1625,27 @@ export function upsertDomainPack(
       description: String(created.description),
       keywords: parseJsonStringArray(created.keywords_json),
       fileExtensions: parseJsonStringArray(created.file_extensions_json),
+      conflictAxes: parseConflictAxes(created.conflict_axes_json),
       isBuiltin: Boolean(created.is_builtin),
       createdAt: String(created.created_at),
       updatedAt: String(created.updated_at),
     },
   };
+}
+
+export function deleteDomainPack(db: DatabaseSync, slugInput: string): { deleted: boolean } {
+  const slug = normalizeCategorySlug(slugInput);
+  const existing = db.prepare('SELECT id, is_builtin FROM domain_packs WHERE slug = ?').get(slug) as
+    | { id: string; is_builtin: number }
+    | undefined;
+  if (!existing) {
+    throw new Error(`Domain pack "${slug}" not found`);
+  }
+  if (Boolean(existing.is_builtin)) {
+    throw new Error(`Built-in starter domain pack "${slug}" cannot be deleted; you can edit its keywords or conflict axes instead.`);
+  }
+  db.prepare('DELETE FROM domain_packs WHERE slug = ?').run(slug);
+  return { deleted: true };
 }
 
 export function deleteProvider(db: DatabaseSync, providerId: string): { deleted: boolean; providers: ProviderConfig[] } {

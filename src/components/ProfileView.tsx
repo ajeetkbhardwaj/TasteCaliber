@@ -9,6 +9,9 @@ import {
   Pencil,
   Archive,
   Sparkles,
+  Plus,
+  Trash2,
+  Layers,
 } from 'lucide-react';
 import {
   DomainPack,
@@ -25,6 +28,7 @@ interface ProfileViewProps {
   packages: TastePackage[];
   lintResults: LintFileResult[];
   domainPacks?: DomainPack[];
+  activeWorkspace?: string;
   onFeedback: (learningId: string, feedback: 'accept' | 'reject') => Promise<void>;
   onResolveConflict: (
     learningId: string,
@@ -39,6 +43,7 @@ export function ProfileView({
   packages,
   lintResults,
   domainPacks,
+  activeWorkspace,
   onFeedback,
   onResolveConflict,
   onSyncPackages,
@@ -49,7 +54,7 @@ export function ProfileView({
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [selectedPkgScope, setSelectedPkgScope] = useState<TasteScope>('project');
 
   // Inline edit state
@@ -63,7 +68,19 @@ export function ProfileView({
   const [bootstrapText, setBootstrapText] = useState('');
   const [bootstrapScope, setBootstrapScope] = useState<TasteScope>('project');
   const [bootstrapping, setBootstrapping] = useState(false);
-  const [bootstrapNotice, setBootstrapNotice] = useState<string | null>(null);
+  const [bootstrapNotice, setBootstrapNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Domain Pack editor state
+  const [showDomainForm, setShowDomainForm] = useState(false);
+  const [editingDomainSlug, setEditingDomainSlug] = useState<string | null>(null);
+  const [domSlug, setDomSlug] = useState('');
+  const [domLabel, setDomLabel] = useState('');
+  const [domDesc, setDomDesc] = useState('');
+  const [domKeywords, setDomKeywords] = useState('');
+  const [domExtensions, setDomExtensions] = useState('');
+  const [domAxesText, setDomAxesText] = useState('');
+  const [savingDomain, setSavingDomain] = useState(false);
+  const [domainNotice, setDomainNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const availableCategories = Array.from(
     new Set<string>([
@@ -119,10 +136,14 @@ export function ProfileView({
   };
 
   const handleSaveEdit = async (id: string) => {
-    if (!editRuleText.trim()) return;
+    if (!editRuleText.trim()) {
+      setSyncMessage({ type: 'err', text: 'Rule text cannot be empty.' });
+      return;
+    }
     setBusyId(id);
+    setSyncMessage(null);
     try {
-      await fetch(`/api/learnings/${id}`, {
+      const res = await fetch(`/api/learnings/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -131,8 +152,16 @@ export function ProfileView({
           category: editCategory,
         }),
       });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setSyncMessage({ type: 'err', text: j.error || 'Failed to save changes.' });
+        return;
+      }
       setEditingId(null);
+      setSyncMessage({ type: 'ok', text: 'Saved preference changes.' });
       await onRefresh();
+    } catch {
+      setSyncMessage({ type: 'err', text: 'Network error while saving rule changes.' });
     } finally {
       setBusyId(null);
     }
@@ -140,9 +169,18 @@ export function ProfileView({
 
   const handleArchive = async (id: string) => {
     setBusyId(id);
+    setSyncMessage(null);
     try {
-      await fetch(`/api/learnings/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/learnings/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setSyncMessage({ type: 'err', text: j.error || 'Failed to archive learning.' });
+        return;
+      }
+      setSyncMessage({ type: 'ok', text: 'Archived learning.' });
       await onRefresh();
+    } catch {
+      setSyncMessage({ type: 'err', text: 'Network error while archiving learning.' });
     } finally {
       setBusyId(null);
     }
@@ -150,9 +188,18 @@ export function ProfileView({
 
   const handleRestore = async (id: string) => {
     setBusyId(id);
+    setSyncMessage(null);
     try {
-      await fetch(`/api/learnings/${id}/restore`, { method: 'POST' });
+      const res = await fetch(`/api/learnings/${id}/restore`, { method: 'POST' });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setSyncMessage({ type: 'err', text: j.error || 'Failed to restore learning.' });
+        return;
+      }
+      setSyncMessage({ type: 'ok', text: 'Restored learning.' });
       await onRefresh();
+    } catch {
+      setSyncMessage({ type: 'err', text: 'Network error while restoring learning.' });
     } finally {
       setBusyId(null);
     }
@@ -161,7 +208,7 @@ export function ProfileView({
   const handleBootstrap = async (e: FormEvent) => {
     e.preventDefault();
     if (bootstrapText.trim().length < 10) {
-      setBootstrapNotice('Paste at least 10 characters of coding guidelines or notes.');
+      setBootstrapNotice({ type: 'err', text: 'Paste at least 10 characters of coding guidelines or notes.' });
       return;
     }
     setBootstrapping(true);
@@ -173,37 +220,163 @@ export function ProfileView({
         body: JSON.stringify({
           text: bootstrapText.trim(),
           scope: bootstrapScope,
+          workspaceId: activeWorkspace && activeWorkspace !== 'all' ? activeWorkspace : undefined,
           sourceAgent: 'TasteCaliber Workbench',
         }),
       });
-      const json = await res.json();
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        learned?: unknown[] | number;
+        processedCount?: number;
+        skippedNoise?: number;
+      };
       if (!res.ok) {
-        setBootstrapNotice(json.error || 'Bootstrap failed.');
+        setBootstrapNotice({ type: 'err', text: json.error || 'Bootstrap failed.' });
         return;
       }
       const learnedCount = Array.isArray(json.learned) ? json.learned.length : Number(json.learned ?? 0);
-      setBootstrapNotice(
-        `Processed ${json.processedCount ?? 0} statement(s): ${learnedCount} learned/updated, ${json.skippedNoise ?? 0} noise filtered.`,
-      );
+      setBootstrapNotice({
+        type: 'ok',
+        text: `Processed ${json.processedCount ?? 0} statement(s): ${learnedCount} learned/updated, ${json.skippedNoise ?? 0} noise filtered.`,
+      });
       setBootstrapText('');
       await onRefresh();
+    } catch {
+      setBootstrapNotice({ type: 'err', text: 'Network error while bootstrapping rules.' });
     } finally {
       setBootstrapping(false);
     }
   };
 
-  const handleSync = async (action: 'push' | 'pull', fromScope: TasteScope, toScope: TasteScope) => {
-    setSyncMessage('Synchronizing...');
+  const openNewDomainForm = () => {
+    setEditingDomainSlug(null);
+    setDomSlug('');
+    setDomLabel('');
+    setDomDesc('');
+    setDomKeywords('');
+    setDomExtensions('');
+    setDomAxesText('');
+    setDomainNotice(null);
+    setShowDomainForm(true);
+  };
+
+  const openEditDomainForm = (pack: DomainPack) => {
+    setEditingDomainSlug(pack.slug);
+    setDomSlug(pack.slug);
+    setDomLabel(pack.label);
+    setDomDesc(pack.description);
+    setDomKeywords(pack.keywords.join(', '));
+    setDomExtensions(pack.fileExtensions.join(', '));
+    setDomAxesText((pack.conflictAxes ?? []).map((a) => `${a.sideA} vs ${a.sideB}`).join('\n'));
+    setDomainNotice(null);
+    setShowDomainForm(true);
+  };
+
+  const handleSaveDomain = async (e: FormEvent) => {
+    e.preventDefault();
+    if (domSlug.trim().length < 2 || domLabel.trim().length < 2) {
+      setDomainNotice({ type: 'err', text: 'Slug and display label must each be at least 2 characters.' });
+      return;
+    }
+    setSavingDomain(true);
+    setDomainNotice(null);
     try {
-      await onSyncPackages(action, fromScope, toScope);
-      setSyncMessage(`Completed ${action}: ${fromScope} -> ${toScope}`);
+      const keywords = domKeywords
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+      const fileExtensions = domExtensions
+        .split(',')
+        .map((ext) => ext.trim())
+        .filter(Boolean);
+      const conflictAxes = domAxesText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const parts = line.split(/\s+vs\s+|\s*\|\s*|,/i).map((p) => p.trim()).filter(Boolean);
+          return parts.length >= 2 ? [parts[0], parts[1]] : null;
+        })
+        .filter((x): x is [string, string] => Boolean(x));
+
+      const res = await fetch('/api/domains', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: domSlug.trim(),
+          label: domLabel.trim(),
+          description: domDesc.trim(),
+          keywords,
+          fileExtensions,
+          conflictAxes,
+          replace: Boolean(editingDomainSlug),
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string; created?: boolean };
+      if (!res.ok) {
+        setDomainNotice({ type: 'err', text: json.error || 'Failed to save domain pack.' });
+        return;
+      }
+      setDomainNotice({
+        type: 'ok',
+        text: editingDomainSlug
+          ? `Updated domain pack "${domSlug.trim()}".`
+          : `Registered domain pack "${domSlug.trim()}".`,
+      });
+      setShowDomainForm(false);
+      setEditingDomainSlug(null);
+      await onRefresh();
     } catch {
-      setSyncMessage('Sync failed.');
+      setDomainNotice({ type: 'err', text: 'Network error while saving domain pack.' });
+    } finally {
+      setSavingDomain(false);
     }
   };
 
-  const activePackage = packages.find((p) => p.scope === selectedPkgScope) ?? packages[0];
+  const handleDeleteDomain = async (slug: string) => {
+    setDomainNotice(null);
+    setBusyId(`dom-${slug}`);
+    try {
+      const res = await fetch(`/api/domains/${encodeURIComponent(slug)}`, { method: 'DELETE' });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setDomainNotice({ type: 'err', text: json.error || 'Failed to delete domain pack.' });
+        return;
+      }
+      setDomainNotice({ type: 'ok', text: `Deleted custom domain pack "${slug}".` });
+      await onRefresh();
+    } catch {
+      setDomainNotice({ type: 'err', text: 'Network error while deleting domain pack.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSync = async (action: 'push' | 'pull', fromScope: TasteScope, toScope: TasteScope) => {
+    setSyncMessage({ type: 'ok', text: 'Synchronizing...' });
+    try {
+      await onSyncPackages(action, fromScope, toScope);
+      setSyncMessage({ type: 'ok', text: `Completed ${action}: ${fromScope} -> ${toScope}` });
+    } catch (err) {
+      setSyncMessage({ type: 'err', text: err instanceof Error ? err.message : 'Sync failed.' });
+    }
+  };
+
+  const activePackage =
+    (activeWorkspace && activeWorkspace !== 'all'
+      ? packages.find(
+          (p) =>
+            p.namespace.toLowerCase() === activeWorkspace.toLowerCase() &&
+            p.scope === selectedPkgScope,
+        )
+      : undefined) ??
+    packages.find((p) => p.scope === selectedPkgScope) ??
+    packages[0];
   const allLintErrors = lintResults.reduce((sum, r) => sum + r.errors, 0);
+  const isCustomPkgWorkspace =
+    activePackage &&
+    activePackage.namespace !== 'local-studio' &&
+    activePackage.namespace !== 'local';
 
   return (
     <div className="space-y-6">
@@ -299,7 +472,7 @@ export function ProfileView({
                   Batch Bootstrap Guidelines (/learn-taste)
                 </h3>
                 <p className="text-xs text-slate-600">
-                  Paste bulleted conventions, ESLint notes, or code review guidelines to extract and classify them via taste-1.
+                  Paste bulleted conventions, ESLint notes, or code review guidelines to extract and classify them via Taste.
                 </p>
               </div>
               <select
@@ -321,7 +494,12 @@ export function ProfileView({
             />
             <div className="flex flex-wrap items-center justify-between gap-3">
               {bootstrapNotice ? (
-                <span className="text-xs text-emerald-800">{bootstrapNotice}</span>
+                <span
+                  role={bootstrapNotice.type === 'err' ? 'alert' : 'status'}
+                  className={`text-xs ${bootstrapNotice.type === 'err' ? 'text-red-700 font-medium' : 'text-emerald-800'}`}
+                >
+                  {bootstrapNotice.text}
+                </span>
               ) : (
                 <span className="text-xs text-slate-500">Semantic deduplication merges overlapping rules automatically.</span>
               )}
@@ -603,9 +781,11 @@ export function ProfileView({
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
               <div className="text-xs text-slate-600 font-mono">
                 {selectedPkgScope === 'project'
-                  ? '.tastecaliber/taste/taste.md'
+                  ? isCustomPkgWorkspace
+                    ? `.tastecaliber/taste/workspaces/${activePackage.namespace}/taste.md`
+                    : '.tastecaliber/taste/taste.md'
                   : selectedPkgScope === 'global'
-                    ? '~/.tastecaliber/taste/typescript/taste.md'
+                    ? `~/.tastecaliber/taste/${activePackage?.category ?? 'typescript'}/taste.md`
                     : `tastecaliber.dev/${activePackage?.namespace ?? 'local'}/taste`}
               </div>
               <div className="flex items-center gap-2">
@@ -627,9 +807,20 @@ export function ProfileView({
             </div>
 
             {syncMessage && (
-              <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-3 py-2 flex items-center gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span>{syncMessage}</span>
+              <div
+                role={syncMessage.type === 'err' ? 'alert' : 'status'}
+                className={`text-xs border rounded px-3 py-2 flex items-center gap-2 ${
+                  syncMessage.type === 'err'
+                    ? 'text-red-800 bg-red-50 border-red-200'
+                    : 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                }`}
+              >
+                {syncMessage.type === 'err' ? (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{syncMessage.text}</span>
               </div>
             )}
 
@@ -653,6 +844,215 @@ export function ProfileView({
           </div>
         </section>
       </div>
+
+      {/* Domain Packs & Custom Category Taxonomy Manager */}
+      <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 inline-flex items-center gap-2">
+              <Layers className="w-4 h-4 text-slate-700" />
+              Domain Packs &amp; Custom Conflict Axes ({domainPacks?.length ?? 0})
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Extend Taste classification beyond the built-in 11 categories with custom keywords, file extensions, and contradiction pairs.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => (showDomainForm ? setShowDomainForm(false) : openNewDomainForm())}
+            className="px-3 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {showDomainForm ? 'Close Editor' : 'Add Domain Pack'}
+          </button>
+        </div>
+
+        {domainNotice && (
+          <div
+            role="status"
+            className={`p-3 text-xs rounded-lg border ${
+              domainNotice.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            {domainNotice.text}
+          </div>
+        )}
+
+        {showDomainForm && (
+          <form onSubmit={handleSaveDomain} className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="dom-slug" className="block text-xs font-medium text-slate-700 mb-1">
+                  Domain Slug
+                </label>
+                <input
+                  id="dom-slug"
+                  type="text"
+                  value={domSlug}
+                  disabled={Boolean(editingDomainSlug)}
+                  onChange={(e) => setDomSlug(e.target.value)}
+                  placeholder="e.g. rust"
+                  className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
+                />
+              </div>
+              <div>
+                <label htmlFor="dom-label" className="block text-xs font-medium text-slate-700 mb-1">
+                  Display Label
+                </label>
+                <input
+                  id="dom-label"
+                  type="text"
+                  value={domLabel}
+                  onChange={(e) => setDomLabel(e.target.value)}
+                  placeholder="e.g. Rust Systems"
+                  className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="dom-desc" className="block text-xs font-medium text-slate-700 mb-1">
+                Description
+              </label>
+              <input
+                id="dom-desc"
+                type="text"
+                value={domDesc}
+                onChange={(e) => setDomDesc(e.target.value)}
+                placeholder="Cargo, clippy, error propagation, and async runtime rules"
+                className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="dom-keywords" className="block text-xs font-medium text-slate-700 mb-1">
+                  Keywords (comma-separated)
+                </label>
+                <input
+                  id="dom-keywords"
+                  type="text"
+                  value={domKeywords}
+                  onChange={(e) => setDomKeywords(e.target.value)}
+                  placeholder="cargo, clippy, tokio, unwrap, borrow"
+                  className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white"
+                />
+              </div>
+              <div>
+                <label htmlFor="dom-exts" className="block text-xs font-medium text-slate-700 mb-1">
+                  File Extensions (comma-separated)
+                </label>
+                <input
+                  id="dom-exts"
+                  type="text"
+                  value={domExtensions}
+                  onChange={(e) => setDomExtensions(e.target.value)}
+                  placeholder=".rs, .toml"
+                  className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="dom-axes" className="block text-xs font-medium text-slate-700 mb-1">
+                Contradiction Axes (one per line, e.g. <span className="font-mono">unwrap vs result propagation</span>)
+              </label>
+              <textarea
+                id="dom-axes"
+                rows={2}
+                value={domAxesText}
+                onChange={(e) => setDomAxesText(e.target.value)}
+                placeholder="unwrap vs result propagation"
+                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDomainForm(false);
+                  setEditingDomainSlug(null);
+                }}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingDomain}
+                className="px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                {savingDomain ? 'Saving...' : editingDomainSlug ? 'Save Domain Pack' : 'Create Domain Pack'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {(domainPacks ?? []).map((pack) => (
+            <div key={pack.id} className="border border-slate-200 rounded-lg p-4 flex flex-col justify-between space-y-3">
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900">{pack.label}</span>
+                      <span className="text-[11px] font-mono text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                        {pack.slug}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-600">{pack.description}</p>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openEditDomainForm(pack)}
+                      aria-label={`Edit ${pack.label}`}
+                      title="Edit domain pack"
+                      className="p-1.5 text-slate-600 bg-slate-100 border border-slate-200 rounded hover:bg-slate-200 cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                    {!pack.isBuiltin && (
+                      <button
+                        type="button"
+                        disabled={busyId === `dom-${pack.slug}`}
+                        onClick={() => handleDeleteDomain(pack.slug)}
+                        aria-label={`Delete ${pack.label}`}
+                        title="Delete custom domain pack"
+                        className="p-1.5 text-slate-600 bg-slate-100 border border-slate-200 rounded hover:bg-red-50 hover:text-red-700 hover:border-red-200 cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="text-[11px] text-slate-500 font-mono space-y-0.5 pt-1">
+                  <p className="truncate">kw: {pack.keywords.join(', ') || 'none'}</p>
+                  <p className="truncate">ext: {pack.fileExtensions.join(', ') || 'any'}</p>
+                  {(pack.conflictAxes?.length ?? 0) > 0 && (
+                    <p className="text-amber-800 truncate">
+                      axes: {(pack.conflictAxes ?? []).map((a) => `${a.sideA} <-> ${a.sideB}`).join('; ')}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
+                <span>{pack.isBuiltin ? 'Starter Pack' : 'Custom Pack'}</span>
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter(pack.slug)}
+                  className="text-blue-700 font-medium hover:underline cursor-pointer"
+                >
+                  Filter Rules
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }

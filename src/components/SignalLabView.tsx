@@ -3,6 +3,7 @@ import { Play, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { PipelineStepTrace, SignalType, TasteScope } from '../engine/types';
 
 interface SignalLabViewProps {
+  activeWorkspace?: string;
   onSignalProcessed: () => Promise<void>;
 }
 
@@ -48,7 +49,7 @@ const PRESETS: Array<{
   },
 ];
 
-export function SignalLabView({ onSignalProcessed }: SignalLabViewProps) {
+export function SignalLabView({ activeWorkspace, onSignalProcessed }: SignalLabViewProps) {
   const [signalType, setSignalType] = useState<SignalType>('edit');
   const [scope, setScope] = useState<TasteScope>('project');
   const [sourceAgent, setSourceAgent] = useState('Claude Code');
@@ -85,6 +86,7 @@ export function SignalLabView({ onSignalProcessed }: SignalLabViewProps) {
         body: JSON.stringify({
           signalType,
           scope,
+          workspaceId: activeWorkspace && activeWorkspace !== 'all' ? activeWorkspace : undefined,
           sourceAgent,
           filePath: filePath.trim() || null,
           rawInput: rawInput.trim(),
@@ -110,11 +112,18 @@ export function SignalLabView({ onSignalProcessed }: SignalLabViewProps) {
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
       {/* Input Form */}
       <section className="xl:col-span-6 bg-white border border-slate-200 rounded-lg p-6 space-y-5">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">Signal &amp; Diff Ingestion Lab</h2>
-          <p className="mt-1 text-xs text-slate-600">
-            Simulate an accept, reject, or code diff from any coding agent and inspect all four pipeline steps.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">Signal &amp; Diff Ingestion Lab</h2>
+            <p className="mt-1 text-xs text-slate-600">
+              Simulate an accept, reject, or code diff from any coding agent and inspect all four pipeline steps.
+            </p>
+          </div>
+          {activeWorkspace && activeWorkspace !== 'all' && (
+            <span className="text-xs font-mono text-slate-600 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded">
+              workspace: {activeWorkspace}
+            </span>
+          )}
         </div>
 
         <div>
@@ -268,7 +277,7 @@ export function SignalLabView({ onSignalProcessed }: SignalLabViewProps) {
 
         {!trace ? (
           <div className="py-10 border-t border-slate-200 text-center text-xs text-slate-500">
-            Submit a signal on the left to observe Step 1 extraction, Step 2 taste-1 decision probabilities, Step 3 markdown output, and Step 4 SQLite RL update.
+            Submit a signal on the left to observe Step 1 extraction, Step 2 Taste decision probabilities, Step 3 markdown output, and Step 4 SQLite RL update.
           </div>
         ) : (
           <div className="space-y-4" data-testid="pipeline-trace">
@@ -314,7 +323,7 @@ export function SignalLabView({ onSignalProcessed }: SignalLabViewProps) {
             {/* Step 2 */}
             <div className="p-4 bg-slate-900 text-slate-50 rounded-lg space-y-3">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-white">Step 2 · taste-1 Decision Classifier</span>
+                <span className="font-semibold text-white">Step 2 · Taste Decision Classifier</span>
                 <span className="font-mono text-slate-300">
                   salience {trace.step2.salienceScore.toFixed(2)} · {trace.step2.polarity}
                 </span>

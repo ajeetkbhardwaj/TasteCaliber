@@ -8,6 +8,7 @@ import {
   RlEpisode,
   TasteLearning,
   TastePackage,
+  TasteScope,
   TasteSignalRecord,
 } from '../engine/types';
 
@@ -19,7 +20,15 @@ export interface AgentConnection {
   call_count: number;
 }
 
+export interface WorkspaceSummary {
+  namespace: string;
+  learningCount: number;
+  scopes: TasteScope[];
+}
+
 export interface OverviewData {
+  activeWorkspace?: string;
+  workspaces?: WorkspaceSummary[];
   metaRlConfig: {
     betaNS: number;
     gammaNS: number;
@@ -42,4 +51,3 @@ export interface OverviewData {
   domainPacks?: DomainPack[];
   agents: AgentConnection[];
 }
-

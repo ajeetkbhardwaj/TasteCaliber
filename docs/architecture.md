@@ -1,6 +1,6 @@
-# TasteCaliber Architecture & `taste-1` Engine
+# TasteCaliber Architecture & Taste Engine
 
-TasteCaliber separates **text processing** (Steps 1 and 3, handled by swappable LLMs or deterministic parsers) from **preference decision-making** (Step 2, handled exclusively by `taste-1`).
+TasteCaliber separates **text processing** (Steps 1 and 3, handled by swappable LLMs or deterministic parsers) from **preference decision-making** (Step 2, handled exclusively by Taste).
 
 ---
 
@@ -17,7 +17,7 @@ TasteCaliber separates **text processing** (Steps 1 and 3, handled by swappable 
                              │
                              ▼
   ╔══════════════════════════════════════════════════════════╗
-  ║ 2. taste-1 (Meta Neuro-Symbolic Decision Classifier)     ║
+  ║ 2. Taste (Meta Neuro-Symbolic Decision Classifier)       ║
   ║    • Neural: salience & category affinity scoring        ║
   ║    • Symbolic: fixed taxonomy + contradiction detection  ║
   ║    • Meta-RL: calibrated confidence & status updates     ║
@@ -38,7 +38,7 @@ TasteCaliber separates **text processing** (Steps 1 and 3, handled by swappable 
 
 ---
 
-## 2. Why `taste-1` Is Not an LLM
+## 2. Why Taste Is Not an LLM
 
 Using a generative LLM to directly judge coding preferences causes four failure modes:
 1. **Gap-filling**: LLMs invent preferences when diff evidence is thin.
@@ -46,7 +46,7 @@ Using a generative LLM to directly judge coding preferences causes four failure 
 3. **Uncalibrated probabilities**: LLM confidence numbers are generated tokens, not calibrated empirical reliability.
 4. **Statelessness**: LLMs forget prior decisions and silently overwrite conflicting rules.
 
-`taste-1` returns **typed decisions and calibrated probabilities** (`src/engine/taste1.ts`):
+Taste returns **typed decisions and calibrated probabilities** (`src/engine/taste1.ts`):
 - **Deterministic**: Identical input signals always yield identical category and salience decisions.
 - **Extensible Symbolic Taxonomy (`TASTE_CATEGORIES` + `domain_packs`)**: Ships with 11 canonical software categories (`typescript`, `architecture`, `cli`, `react`, `testing`, `database`, `error-handling`, `formatting`, `security`, `api`, `performance`), 5 universal daily-agent packs (`python`, `devops`, `writing`, `workflow`, `data`), plus custom workspace domain slugs registered dynamically via `taste_register_domain` (keywords, file extensions, and custom conflict axes) alongside auto-extracted `tags`.
 - **Contradiction Protection**: Evaluates incoming rules against coding and universal behavioral symbolic conflict axes (`use semicolons` vs `omit semicolons`, `tabs` vs `spaces`, `async/await` vs `.then()`, `named exports` vs `default exports`, `avoid any` vs `allow any`, plus `verbosity`, `autonomy`, and `output-format`). Conflicts are flagged (`status = 'conflicted'`) until explicitly resolved.
@@ -79,7 +79,7 @@ TasteCaliber uses Node 22's built-in `node:sqlite` (`DatabaseSync`) with `PRAGMA
 | `packages` | Project, global, and remote taste packages with compiled `taste.md` content |
 | `learnings` | Individual calibrated rules, extensible category slug, `tags` JSON array, confidence, accept/reject counts, KL divergence, and `conflicts_with_id` |
 | `domain_packs` | Built-in and custom domain definitions (`slug`, `label`, `keywords_json`, `file_extensions_json`, `conflict_axes_json`) |
-| `signals` | Raw agent events (`accept`, `reject`, `edit`, `diff`, `prompt`), Step 1 extraction JSON, Step 2 `taste-1` decision JSON |
+| `signals` | Raw agent events (`accept`, `reject`, `edit`, `diff`, `prompt`), Step 1 extraction JSON, Step 2 Taste decision JSON |
 | `rl_episodes` | Audit log of every Meta-RL reward, KL penalty, objective score, and confidence delta |
 | `providers` | Configured Local / NVIDIA NIM / OpenRouter inference endpoints and active Step 1/3 roles |
 | `settings` | Project/user `tasteLearning` toggles and namespace preferences |

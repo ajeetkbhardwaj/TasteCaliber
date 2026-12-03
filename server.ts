@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import 'dotenv/config';
 import http from 'node:http';
 import path from 'node:path';
@@ -6,7 +7,9 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import {
   ALL_MCP_TOOL_NAMES,
   corroborateMicroSkillById,
+  deleteDomainPack,
   deleteProvider,
+  ensureWorkspacePackage,
   getDb,
   getEconomicsSummary,
   getSettings,
@@ -18,7 +21,9 @@ import {
   listProviders,
   listRlEpisodes,
   listSignals,
+  listWorkspaces,
   retireMicroSkill,
+  syncAllPackageMarkdown,
   upsertDomainPack,
   upsertOrCorroborateMicroSkill,
 } from './server/db.ts';
@@ -28,6 +33,7 @@ import {
   archiveOrDeleteLearning,
   bootstrapTasteFromSnippets,
   editLearning,
+  importRulesFromDocument,
   processTasteSignal,
   pushOrPullPackages,
   resolveLearningConflict,
@@ -37,7 +43,9 @@ import {
   activateProviderRole,
   testProviderConnectivity,
   updateProviderSettings,
+  validateProviderBaseUrl,
 } from './server/providers.ts';
+import { compileAgentSkillBundle } from './src/engine/skillsBridge.ts';
 import { META_RL_CONFIG, verifyPatchAgainstTaste } from './src/engine/taste1.ts';
 import { NVIDIA_FAST_MODELS, OPENROUTER_FREE_MODELS } from './src/engine/types.ts';
 import type {
@@ -116,7 +124,7 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       brand: 'TasteCaliber',
-      engine: 'taste-1',
+      engine: 'Taste',
       storage: 'sqlite',
       authProtected: Boolean(process.env.TASTE_API_TOKEN?.trim()),
     });
@@ -151,7 +159,7 @@ async function startServer(): Promise<void> {
   app.get('/mcp', (_req, res) => {
     res.json({
       name: 'tastecaliber-mcp',
-      version: '1.1.0',
+      version: '1.2.0',
       transport: 'streamable-http',
       endpoint: '/mcp',
       stdioCommand: 'npx tsx mcp-stdio.ts',
@@ -165,20 +173,27 @@ async function startServer(): Promise<void> {
   });
 
   // Overview & Dashboard State
-  app.get('/api/overview', (_req, res) => {
-    const learnings = listLearnings(db);
+  app.get('/api/overview', (req, res) => {
+    const rawWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+    const activeWorkspace = rawWs && rawWs !== 'all' ? rawWs : 'all';
+    const nsFilter = activeWorkspace !== 'all' ? activeWorkspace : undefined;
+
+    const learnings = listLearnings(db, nsFilter ? { namespace: nsFilter } : undefined);
     const packages = listPackages(db);
+    const workspaces = listWorkspaces(db);
     const signals = listSignals(db, 12);
     const episodes = listRlEpisodes(db, 30);
     const providers = listProviders(db);
     const settings = getSettings(db);
-    const lintResults = lintAllPackages(db);
+    const lintResults = lintAllPackages(db, nsFilter);
     const microSkills = listMicroSkills(db);
     const economics = getEconomicsSummary(db);
     const domainPacks = listDomainPacks(db);
     const agents = db.prepare('SELECT * FROM agent_connections ORDER BY last_seen_at DESC').all();
 
     res.json({
+      activeWorkspace,
+      workspaces,
       metaRlConfig: META_RL_CONFIG,
       nvidiaFastModels: NVIDIA_FAST_MODELS,
       openRouterFreeModels: OPENROUTER_FREE_MODELS,
@@ -196,30 +211,127 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/workspaces', (_req, res) => {
+    res.json({ workspaces: listWorkspaces(db) });
+  });
+
+  app.post('/api/workspaces', (req, res) => {
+    const rawName = String(req.body?.workspaceId ?? '').trim();
+    const cleaned = rawName.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (cleaned.length < 2) {
+      res.status(400).json({ error: 'Workspace name must contain at least 2 alphanumeric characters.' });
+      return;
+    }
+    const pkg = ensureWorkspacePackage(db, cleaned, 'project');
+    syncAllPackageMarkdown(db);
+    res.json({ workspaceId: pkg.namespace, workspaces: listWorkspaces(db), packages: listPackages(db) });
+  });
+
   // Custom & Starter Domain Packs
   app.get('/api/domains', (_req, res) => {
     res.json({ domainPacks: listDomainPacks(db) });
   });
 
   app.post('/api/domains', (req, res) => {
-    const { slug, label, description, keywords, fileExtensions } = req.body ?? {};
-    if (!slug || !label || String(slug).trim().length < 2 || String(label).trim().length < 2) {
-      res.status(400).json({ error: 'slug and label (min 2 chars) are required.' });
-      return;
+    try {
+      const { slug, label, description, keywords, fileExtensions, conflictAxes, replace } = req.body ?? {};
+      if (!slug || !label || String(slug).trim().length < 2 || String(label).trim().length < 2) {
+        res.status(400).json({ error: 'slug and label (min 2 chars) are required.' });
+        return;
+      }
+      const result = upsertDomainPack(db, {
+        slug: String(slug),
+        label: String(label),
+        description: description !== undefined ? String(description) : undefined,
+        keywords: Array.isArray(keywords) ? keywords.map(String) : [],
+        fileExtensions: Array.isArray(fileExtensions) ? fileExtensions.map(String) : [],
+        conflictAxes: Array.isArray(conflictAxes) ? conflictAxes : [],
+        replace: Boolean(replace),
+      });
+      res.json({ ...result, domainPacks: listDomainPacks(db) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid domain pack payload.' });
     }
-    const result = upsertDomainPack(db, {
-      slug: String(slug),
-      label: String(label),
-      description: description ? String(description) : undefined,
-      keywords: Array.isArray(keywords) ? keywords.map(String) : [],
-      fileExtensions: Array.isArray(fileExtensions) ? fileExtensions.map(String) : [],
+  });
+
+  app.delete('/api/domains/:slug', (req, res) => {
+    try {
+      const result = deleteDomainPack(db, req.params.slug);
+      res.json({ ...result, domainPacks: listDomainPacks(db) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete domain pack';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  // Bidirectional Agent Skill & Rules Bridge
+  app.post('/api/skills/import', async (req, res) => {
+    try {
+      const { content, fileName, defaultCategory, scope, workspaceId, sourceAgent } = req.body ?? {};
+      if (!content || typeof content !== 'string' || content.trim().length < 8) {
+        res.status(400).json({ error: 'content string (min 8 chars) is required.' });
+        return;
+      }
+      const result = await importRulesFromDocument(db, {
+        content,
+        fileName: fileName ? String(fileName) : null,
+        defaultCategory: defaultCategory ? String(defaultCategory) : undefined,
+        scope: (scope as TasteScope) || 'project',
+        workspaceId: workspaceId ? String(workspaceId) : undefined,
+        sourceAgent: sourceAgent ? String(sourceAgent) : 'Workbench Skill Bridge',
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to import rules document' });
+    }
+  });
+
+  app.get('/api/skills/export', (req, res) => {
+    const skillName = typeof req.query.skillName === 'string' ? req.query.skillName : 'tastecaliber-rules';
+    const scope = (req.query.scope as TasteScope | 'all') || 'all';
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
+    const maxTokens = req.query.maxTokens ? Number(req.query.maxTokens) : 1200;
+    const bundle = compileAgentSkillBundle({
+      skillName,
+      scope,
+      maxTokens: Number.isFinite(maxTokens) ? maxTokens : 1200,
+      learnings: listLearnings(db, workspaceId ? { namespace: workspaceId } : undefined),
+      microSkills: listMicroSkills(db),
+      customDomains: listDomainPacks(db),
     });
-    res.json({ ...result, domainPacks: listDomainPacks(db) });
+    res.json({ bundle });
+  });
+
+  app.post('/api/skills/export', (req, res) => {
+    const { skillName, scope, categories, workspaceId, maxTokens, writeToDisk } = req.body ?? {};
+    const bundle = compileAgentSkillBundle({
+      skillName: skillName ? String(skillName) : 'tastecaliber-rules',
+      scope: (scope as TasteScope | 'all') || 'all',
+      categories: Array.isArray(categories) ? categories.map(String) : undefined,
+      maxTokens: typeof maxTokens === 'number' ? maxTokens : 1200,
+      learnings: listLearnings(db, workspaceId ? { namespace: String(workspaceId) } : undefined),
+      microSkills: listMicroSkills(db),
+      customDomains: listDomainPacks(db),
+    });
+    const writtenPaths: string[] = [];
+    if (writeToDisk === true) {
+      const skillsBaseDir = path.resolve(process.cwd(), '.agents', 'skills');
+      const targetDir = path.resolve(skillsBaseDir, bundle.skillName);
+      if (!targetDir.startsWith(skillsBaseDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid skillName target path.' });
+        return;
+      }
+      fs.mkdirSync(targetDir, { recursive: true });
+      const targetFile = path.join(targetDir, 'SKILL.md');
+      fs.writeFileSync(targetFile, bundle.skillMarkdown, 'utf8');
+      writtenPaths.push(path.relative(process.cwd(), targetFile));
+    }
+    res.json({ bundle, writtenPaths });
   });
 
   // Deterministic Pre-Flight Patch / Snippet Compliance Verifier
   app.post('/api/verify-patch', (req, res) => {
-    const { code, filePath, taskQuery, scope } = req.body ?? {};
+    const { code, filePath, taskQuery, scope, workspaceId } = req.body ?? {};
     if (!code || typeof code !== 'string') {
       res.status(400).json({ error: 'code string is required.' });
       return;
@@ -229,7 +341,10 @@ async function startServer(): Promise<void> {
       code,
       filePath: filePath || null,
       taskQuery: taskQuery || undefined,
-      learnings: listLearnings(db, { scope: targetScope }),
+      learnings: listLearnings(db, {
+        scope: targetScope,
+        namespace: workspaceId ? String(workspaceId) : undefined,
+      }),
       microSkills: listMicroSkills(db, { scope: targetScope }),
     });
     res.json(report);
@@ -287,7 +402,8 @@ async function startServer(): Promise<void> {
     const category = (req.query.category as string) || 'all';
     const status = (req.query.status as string) || 'all';
     const search = (req.query.search as string) || '';
-    res.json({ learnings: listLearnings(db, { scope, category, status, search }) });
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
+    res.json({ learnings: listLearnings(db, { scope, category, status, search, namespace: workspaceId }) });
   });
 
   app.patch('/api/learnings/:id', (req, res) => {
@@ -351,7 +467,7 @@ async function startServer(): Promise<void> {
   // Signal Ingestion & Batch Bootstrap
   app.post('/api/signals', async (req, res) => {
     try {
-      const { rawInput, diffBefore, diffAfter, filePath, category, tags, signalType, scope, sourceAgent } = req.body ?? {};
+      const { rawInput, diffBefore, diffAfter, filePath, category, tags, signalType, scope, workspaceId, sourceAgent } = req.body ?? {};
       if (!rawInput || typeof rawInput !== 'string' || rawInput.trim().length < 2) {
         res.status(400).json({ error: 'Please provide a descriptive coding preference or edit note (min 2 chars).' });
         return;
@@ -360,6 +476,7 @@ async function startServer(): Promise<void> {
         sourceAgent: sourceAgent || 'TasteCaliber Lab',
         signalType: (signalType as SignalType) || 'edit',
         scope: (scope as TasteScope) || 'project',
+        workspaceId: workspaceId ? String(workspaceId) : undefined,
         filePath: filePath || null,
         category: category || null,
         tags: Array.isArray(tags) ? tags.map(String) : undefined,
@@ -375,7 +492,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/bootstrap', async (req, res) => {
     try {
-      const { text, filePath, scope, sourceAgent } = req.body ?? {};
+      const { text, filePath, scope, workspaceId, sourceAgent } = req.body ?? {};
       if (!text || typeof text !== 'string' || text.trim().length < 10) {
         res.status(400).json({ error: 'Please paste at least 10 characters of coding guidelines or notes.' });
         return;
@@ -384,6 +501,7 @@ async function startServer(): Promise<void> {
         text,
         filePath,
         scope: (scope as TasteScope) || 'project',
+        workspaceId: workspaceId ? String(workspaceId) : undefined,
         sourceAgent: sourceAgent || 'TasteCaliber Bootstrap',
       });
       res.json(result);
@@ -393,11 +511,13 @@ async function startServer(): Promise<void> {
   });
 
   // Export Taste Profile JSON
-  app.get('/api/export', (_req, res) => {
+  app.get('/api/export', (req, res) => {
+    const workspaceId = typeof req.query.workspaceId === 'string' && req.query.workspaceId !== 'all' ? req.query.workspaceId.trim() : undefined;
     res.json({
       exportedAt: new Date().toISOString(),
       brand: 'TasteCaliber',
-      learnings: listLearnings(db).filter((l) => l.status !== 'archived'),
+      workspaceId: workspaceId ?? 'all',
+      learnings: listLearnings(db, workspaceId ? { namespace: workspaceId } : undefined).filter((l) => l.status !== 'archived'),
       packages: listPackages(db),
       settings: getSettings(db),
     });
@@ -409,12 +529,13 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/packages/sync', (req, res) => {
-    const { action, fromScope, toScope, overwrite } = req.body ?? {};
+    const { action, fromScope, toScope, overwrite, workspaceId } = req.body ?? {};
     if (!['push', 'pull'].includes(action) || !fromScope || !toScope) {
       res.status(400).json({ error: 'action, fromScope, and toScope are required' });
       return;
     }
-    const result = pushOrPullPackages(db, action, fromScope, toScope, Boolean(overwrite));
+    const ws = typeof workspaceId === 'string' && workspaceId.trim() && workspaceId !== 'all' ? workspaceId.trim() : undefined;
+    const result = pushOrPullPackages(db, action, fromScope, toScope, Boolean(overwrite), ws);
     res.json(result);
   });
 
@@ -437,6 +558,19 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Provider name, base URL, and model ID are required.' });
       return;
     }
+    const validKinds: ProviderKind[] = ['local', 'nvidia', 'openrouter', 'custom'];
+    const resolvedKind: ProviderKind = validKinds.includes(kind as ProviderKind) ? (kind as ProviderKind) : 'local';
+    const validRoles: ProviderRole[] = ['input_extractor', 'output_writer', 'both', 'standby'];
+    const resolvedRole: ProviderRole = validRoles.includes(role as ProviderRole) ? (role as ProviderRole) : 'standby';
+
+    let safeBaseUrl: string;
+    try {
+      safeBaseUrl = validateProviderBaseUrl(String(baseUrl), resolvedKind);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid provider Base URL.' });
+      return;
+    }
+
     const id = `prov-${Date.now()}`;
     db.prepare(
       `INSERT INTO providers (id, name, kind, base_url, env_var_name, model_id, role, is_active, last_status)
@@ -444,11 +578,11 @@ async function startServer(): Promise<void> {
     ).run(
       id,
       String(name).trim(),
-      (kind as ProviderKind) || 'local',
-      String(baseUrl).trim(),
+      resolvedKind,
+      safeBaseUrl,
       String(envVarName || '').trim(),
       String(modelId).trim(),
-      (role as ProviderRole) || 'standby',
+      resolvedRole,
     );
     res.json({ providers: listProviders(db), createdId: id });
   });
@@ -458,7 +592,8 @@ async function startServer(): Promise<void> {
       const providers = updateProviderSettings(db, req.params.id, req.body ?? {});
       res.json({ providers });
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : 'Provider not found' });
+      const msg = err instanceof Error ? err.message : 'Provider update failed';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
   });
 

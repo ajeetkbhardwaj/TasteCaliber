@@ -15,6 +15,7 @@ import type {
   TasteLearning,
   TasteScope,
 } from './types.ts';
+import { findFirstCodeMatch, locateOffset, scanCodeStructure } from './codeScanner.ts';
 
 export const META_RL_CONFIG = {
   betaNS: 0.18, // KL-divergence regularization against SFT baseline
@@ -482,30 +483,177 @@ const SIMILARITY_STOP_WORDS = new Set([
   'across', 'code', 'files', 'use', 'prefer', 'always', 'keep', 'make', 'sure',
 ]);
 
+const SYNONYM_STEMS: Record<string, string> = {
+  pure: 'immutable',
+  side: 'mutation',
+  effects: 'mutation',
+  mutating: 'mutation',
+  mutate: 'mutation',
+  immutable: 'immutable',
+  const: 'immutable',
+  brief: 'concise',
+  terse: 'concise',
+  short: 'concise',
+  concise: 'concise',
+  compact: 'concise',
+  detailed: 'verbose',
+  verbose: 'verbose',
+  comprehensive: 'verbose',
+  parameterized: 'prepared',
+  prepared: 'prepared',
+  interpolation: 'dynamic-sql',
+  interpolate: 'dynamic-sql',
+  try: 'exception',
+  catch: 'exception',
+  exceptions: 'exception',
+  throw: 'exception',
+  helpers: 'function',
+  helper: 'function',
+  functions: 'function',
+  methods: 'function',
+  utilities: 'function',
+  utility: 'function',
+  state: 'shared-state',
+  confirm: 'approval',
+  confirmation: 'approval',
+  approve: 'approval',
+  approval: 'approval',
+  explicitly: 'explicit',
+  explicit: 'explicit',
+  typing: 'type',
+  types: 'type',
+  typed: 'type',
+};
+
 function tokenizeForSimilarity(text: string): Set<string> {
   const words = text
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .trim()
     .split(/\s+/)
-    .filter((w) => w.length > 2 && !SIMILARITY_STOP_WORDS.has(w));
+    .filter((w) => w.length > 2 && !SIMILARITY_STOP_WORDS.has(w))
+    .map((w) => SYNONYM_STEMS[w] ?? w);
   return new Set(words);
 }
 
+const SEMANTIC_DIM = 128;
+
+function fnv1aHash(str: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
 /**
- * Computes Sorensen-Dice lexical similarity [0, 1] between two rule statements
- * so paraphrases and concise/expanded variants merge cleanly without false positives.
+ * Deterministic 128-dimensional L2-normalized signed random-projection semantic vector
+ * combining stemmed tokens and character 3-grams. Zero external dependency (Node & Edge safe).
  */
-export function computeRuleSimilarity(ruleA: string, ruleB: string): number {
+export function computeSemanticVector(text: string): number[] {
+  const vec = new Array<number>(SEMANTIC_DIM).fill(0);
+  const stems = Array.from(tokenizeForSimilarity(text));
+  if (stems.length === 0) return vec;
+
+  for (const token of stems) {
+    const h1 = fnv1aHash(token);
+    const idx = h1 % SEMANTIC_DIM;
+    const sign = (h1 & 1) === 0 ? 1 : -1;
+    vec[idx] += sign * 2.0;
+
+    if (token.length >= 4) {
+      for (let i = 0; i <= token.length - 3; i++) {
+        const gram = token.slice(i, i + 3);
+        const hg = fnv1aHash(gram);
+        vec[hg % SEMANTIC_DIM] += ((hg & 1) === 0 ? 1 : -1) * 0.65;
+      }
+    }
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < SEMANTIC_DIM; i++) normSq += vec[i] * vec[i];
+  const norm = Math.sqrt(normSq);
+  if (norm === 0) return vec;
+  for (let i = 0; i < SEMANTIC_DIM; i++) {
+    vec[i] = Math.round((vec[i] / norm) * 10000) / 10000;
+  }
+  return vec;
+}
+
+export function cosineSimilarity(vecA?: number[] | null, vecB?: number[] | null): number {
+  if (!vecA || !vecB || vecA.length === 0 || vecA.length !== vecB.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i++) {
+    dot += vecA[i] * vecB[i];
+    normA += vecA[i] * vecA[i];
+    normB += vecB[i] * vecB[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  if (denom === 0) return 0;
+  return round4(clamp(dot / denom, -1, 1));
+}
+
+/**
+ * Temporal forgetting-curve confidence adjustment (Mem0/Zep pattern).
+ * Established rules with high evidence decay slowly; untouched weak hints drift down cleanly over months.
+ */
+export function computeEffectiveConfidence(
+  learning: Pick<TasteLearning, 'confidence' | 'evidenceCount' | 'updatedAt' | 'status'>,
+  nowMs = Date.now(),
+): {
+  effectiveConfidence: number;
+  decayFactor: number;
+  staleDays: number;
+  isStale: boolean;
+} {
+  const updatedMs = Date.parse(learning.updatedAt);
+  const staleDays = Number.isFinite(updatedMs) ? Math.max(0, (nowMs - updatedMs) / 86_400_000) : 0;
+  const halfLifeDays = 45 + 15 * Math.min(8, Math.max(1, learning.evidenceCount));
+  const decayFactor = round4(Math.exp((-Math.LN2 * staleDays) / halfLifeDays));
+  const retentionFloor = learning.status === 'enforced' ? 0.78 : 0.65;
+  const multiplier = retentionFloor + (1 - retentionFloor) * decayFactor;
+  const effectiveConfidence = round4(clamp(learning.confidence * multiplier, 0.05, 0.99));
+  return {
+    effectiveConfidence,
+    decayFactor,
+    staleDays: Math.round(staleDays * 10) / 10,
+    isStale: staleDays >= 60 && decayFactor < 0.72,
+  };
+}
+
+/**
+ * Computes hybrid semantic + Sorensen-Dice similarity [0, 1] between two rule statements
+ * so paraphrases and synonymous phrasing merge cleanly without false positives.
+ */
+export function computeRuleSimilarity(
+  ruleA: string,
+  ruleB: string,
+  embA?: number[] | null,
+  embB?: number[] | null,
+): number {
   const setA = tokenizeForSimilarity(ruleA);
   const setB = tokenizeForSimilarity(ruleB);
-  if (setA.size === 0 || setB.size === 0) return 0;
-  let intersection = 0;
-  for (const w of setA) {
-    if (setB.has(w)) intersection++;
+  let lexical = 0;
+  if (setA.size > 0 && setB.size > 0) {
+    let intersection = 0;
+    for (const w of setA) {
+      if (setB.has(w)) intersection++;
+    }
+    const denom = setA.size + setB.size;
+    lexical = denom === 0 ? 0 : (2 * intersection) / denom;
   }
-  const denom = setA.size + setB.size;
-  return denom === 0 ? 0 : round4((2 * intersection) / denom);
+
+  const useProvidedEmbeddings = Boolean(
+    embA && embB && embA.length > 0 && embB.length > 0 && embA.length === embB.length,
+  );
+  const vecA = useProvidedEmbeddings ? embA! : computeSemanticVector(ruleA);
+  const vecB = useProvidedEmbeddings ? embB! : computeSemanticVector(ruleB);
+  const semantic = Math.max(0, cosineSimilarity(vecA, vecB));
+  const weightSemantic = useProvidedEmbeddings ? 0.68 : 0.55;
+  return round4(weightSemantic * semantic + (1 - weightSemantic) * lexical);
 }
 
 export function findSimilarLearning(params: {
@@ -515,6 +663,7 @@ export function findSimilarLearning(params: {
   scope: TasteScope;
   existingLearnings: TasteLearning[];
   contradictsId: string | null;
+  candidateEmbedding?: number[] | null;
 }): TasteLearning | null {
   if (params.contradictsId) return null;
   const candidates = params.existingLearnings.filter(
@@ -525,13 +674,18 @@ export function findSimilarLearning(params: {
   const exact = candidates.find((l) => l.ruleKey === params.ruleKey);
   if (exact) return exact;
 
-  // 2. Semantic token overlap >= 0.58 within the same category
+  // 2. Hybrid semantic + lexical overlap (>= 0.52 same category, or >= 0.76 cross-category)
   let bestMatch: TasteLearning | null = null;
   let bestScore = 0;
   for (const l of candidates) {
-    if (l.category !== params.category) continue;
-    const sim = computeRuleSimilarity(params.candidateRule, l.ruleText);
-    if (sim >= 0.58 && sim > bestScore) {
+    const sim = computeRuleSimilarity(
+      params.candidateRule,
+      l.ruleText,
+      params.candidateEmbedding,
+      l.embedding,
+    );
+    const threshold = l.category === params.category ? 0.52 : 0.76;
+    if (sim >= threshold && sim > bestScore) {
       bestScore = sim;
       bestMatch = l;
     }
@@ -612,7 +766,7 @@ export function deterministicExtractSignal(input: {
 }
 
 /**
- * Step 2: taste-1 Meta Neuro-Symbolic Classifier
+ * Step 2: Taste Meta Neuro-Symbolic Classifier
  * Does NOT generate text. Evaluates structured signals deterministically:
  *  - Neural intuition layer: lexical + structural pattern affinity across categories
  *  - Symbolic rule layer: fixed category enforcement, noise gating, contradiction detection
@@ -764,7 +918,22 @@ export function classifyWithTaste1(params: {
       const existingPrimary = stripComparison(existing.ruleText);
       const newPrimary = stripComparison(extracted.candidateRule);
 
-      for (const axis of CONFLICT_AXES) {
+      const dynamicAxes: ConflictAxis[] = [];
+      for (const pack of customDomains ?? []) {
+        for (const ca of pack.conflictAxes ?? []) {
+          if (ca.sideA?.trim() && ca.sideB?.trim()) {
+            const escA = ca.sideA.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escB = ca.sideB.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            dynamicAxes.push({
+              axis: `${pack.slug}:${ca.axis || 'custom'}`,
+              sideA: new RegExp(escA, 'i'),
+              sideB: new RegExp(escB, 'i'),
+            });
+          }
+        }
+      }
+
+      for (const axis of [...CONFLICT_AXES, ...dynamicAxes]) {
         const exA = axis.sideA.test(existingPrimary);
         const exB = axis.sideB.test(existingPrimary);
         const nwA = axis.sideA.test(newPrimary);
@@ -906,7 +1075,7 @@ export function compileTasteMarkdown(params: {
     `# Taste Profile: ${title}`,
     ``,
     `> Scope: ${scope}`,
-    `> Engine: taste-1 (Meta Neuro-Symbolic)`,
+    `> Engine: Taste (Meta Neuro-Symbolic)`,
     `> Learnings: ${active.length}`,
     ``,
   ];
@@ -1048,9 +1217,135 @@ export function lintTasteMarkdown(file: string, content: string): LintFileResult
   };
 }
 
+function normalizeDiffForVerification(raw: string): string {
+  const isUnifiedDiff =
+    /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/m.test(raw) ||
+    (/^\+\+\+\s+/m.test(raw) && /^---\s+/m.test(raw));
+  if (!isUnifiedDiff) return raw;
+
+  return raw
+    .split('\n')
+    .map((line) => {
+      if (
+        line.startsWith('diff --git ') ||
+        line.startsWith('index ') ||
+        line.startsWith('--- ') ||
+        line.startsWith('+++ ') ||
+        line.startsWith('@@ ')
+      ) {
+        return ' '.repeat(line.length);
+      }
+      if (line.startsWith('-')) {
+        return ' '.repeat(line.length);
+      }
+      if (line.startsWith('+')) {
+        return ` ${line.slice(1)}`;
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+function extractAvoidedCodeTokens(ruleText: string): string[] {
+  const found = new Set<string>();
+  const genericWords = new Set([
+    'using',
+    'calling',
+    'leaving',
+    'writing',
+    'default',
+    'explicit',
+    'implicit',
+    'nested',
+    'global',
+    'local',
+    'static',
+    'dynamic',
+    'mutable',
+    'sync',
+    'async',
+    'production',
+    'handlers',
+    'functions',
+    'methods',
+    'classes',
+    'values',
+    'variables',
+    'objects',
+    'arrays',
+    'strings',
+    'numbers',
+    'imports',
+    'exports',
+    'code',
+    'files',
+    'lines',
+    'comments',
+    'errors',
+    'blocks',
+    'statements',
+    'queries',
+    'tables',
+    'routes',
+    'tests',
+    'types',
+    'plain',
+    'raw',
+    'direct',
+    'manual',
+    'inline',
+  ]);
+  const knownCodeTokens = new Set([
+    'eval',
+    'exec',
+    'var',
+    'any',
+    'innerhtml',
+    'dangerouslysetinnerhtml',
+    'unwrap',
+    'expect',
+    'print',
+    'alert',
+    'confirm',
+    'prompt',
+    'moment',
+    'goto',
+    'document.write',
+  ]);
+
+  const patterns = [
+    /\b(?:avoid|never|forbid|ban|do not use|don't use|no)\s+(?:calling\s+|using\s+)?`?([A-Za-z_][A-Za-z0-9_.:$-]{1,}(?:\(\))?)`?/gi,
+    /\b(?:prefer|use)\s+[^.;,\n]{2,60}?\s+(?:over|instead of|rather than)\s+(?:calling\s+|using\s+)?`?([A-Za-z_][A-Za-z0-9_.:$-]{1,}(?:\(\))?)`?/gi,
+    /\breplace\s+`?([A-Za-z_][A-Za-z0-9_.:$-]{1,}(?:\(\))?)`?\s+with\b/gi,
+  ];
+
+  for (const rx of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(ruleText)) !== null) {
+      const token = m[1]?.trim();
+      if (!token) continue;
+      const lower = token.replace(/\(\)$/, '').toLowerCase();
+      if (genericWords.has(lower)) continue;
+      const looksCodeLike =
+        ruleText.includes(`\`${token}\``) ||
+        token.endsWith('()') ||
+        token.includes('.') ||
+        token.includes('_') ||
+        token.includes('$') ||
+        /[a-z][A-Z]/.test(token) ||
+        knownCodeTokens.has(lower);
+      if (looksCodeLike) {
+        found.add(token);
+      }
+    }
+  }
+  return Array.from(found);
+}
+
 /**
- * Deterministic pre-flight patch/snippet verifier for coding and daily-task agents.
- * Checks proposed code, diff, or drafted text against active enforced & hint rules.
+ * Deterministic comment- and string-safe pre-flight patch/snippet verifier for coding and daily-task agents.
+ * Strips comments & plain strings with a 1:1 line-preserving scanner, handles unified diffs, computes
+ * structural metrics, validates against active enforced & hint rules, and reports exact rule coverage.
  */
 export function verifyPatchAgainstTaste(params: {
   code: string;
@@ -1059,12 +1354,28 @@ export function verifyPatchAgainstTaste(params: {
   learnings: TasteLearning[];
   microSkills?: MicroSkill[];
 }): PatchVerificationResult {
-  const snippet = params.code ?? '';
+  const rawSnippet = params.code ?? '';
+  const snippet = normalizeDiffForVerification(rawSnippet);
+  const scan = scanCodeStructure(snippet, params.filePath);
   const active = params.learnings.filter((l) => l.status === 'enforced' || l.status === 'hint');
   const violations: PatchViolation[] = [];
   const warnings: PatchViolation[] = [];
+  const checkedRuleIds = new Set<string>();
+  const advisoryRuleIds = new Set<string>();
 
-  const pushFinding = (learning: TasteLearning, reason: string) => {
+  const fpLower = (params.filePath ?? '').toLowerCase();
+  const isTsOrJs =
+    /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(fpLower) ||
+    (!fpLower && /\b(export|import|const|let|function|interface)\b/.test(scan.codeOnly));
+  const isPython =
+    /\.(py|pyi)$/.test(fpLower) ||
+    (!fpLower && (/\bdef\s+\w+\s*\(/.test(scan.codeOnly) || /^\s*from\s+\S+\s+import\b/m.test(scan.codeOnly)));
+
+  const pushFinding = (
+    learning: TasteLearning,
+    reason: string,
+    loc?: { line: number; column: number; excerpt: string } | null,
+  ) => {
     const entry: PatchViolation = {
       severity: learning.status === 'enforced' ? 'error' : 'warning',
       learningId: learning.id,
@@ -1072,6 +1383,7 @@ export function verifyPatchAgainstTaste(params: {
       ruleText: learning.ruleText,
       confidence: learning.confidence,
       reason,
+      ...(loc ? { line: loc.line, column: loc.column, excerpt: loc.excerpt } : {}),
     };
     if (entry.severity === 'error') violations.push(entry);
     else warnings.push(entry);
@@ -1079,86 +1391,302 @@ export function verifyPatchAgainstTaste(params: {
 
   for (const rule of active) {
     const rt = rule.ruleText.toLowerCase();
+    let handledMechanically = false;
 
-    // 1. Explicit `any` check in TS
-    if (/\b(avoid|forbid|ban|no)\b.*\bany\b/.test(rt) && /(:\s*any\b|\bas\s+any\b|<any>)/.test(snippet)) {
-      pushFinding(rule, 'Found explicit `any` type annotation or cast in submitted snippet.');
-      continue;
+    // 1. Explicit `any` check in TS (comment/string-safe)
+    if (/\b(avoid|forbid|ban|no|never)\b.*\bany\b/.test(rt) || /\binstead of\s+`?any`?\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /(:\s*any\b|\bas\s+any\b|<any>)/);
+      if (loc) {
+        pushFinding(rule, 'Found explicit `any` type annotation or cast in submitted code.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
     }
 
-    // 2. Parameterized SQLite / SQL check
-    if (
-      /\b(parameterized|prepared)\b.*\b(sql|sqlite|quer)/.test(rt) &&
-      /`[^`]*\b(SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{/i.test(snippet)
-    ) {
-      pushFinding(rule, 'Detected template-literal SQL string interpolation instead of parameterized prepared statement.');
-      continue;
-    }
-
-    // 3. Default vs named export check
-    if (/\bnamed\s+exports?\b/.test(rt) && /\bexport\s+default\b/.test(snippet)) {
-      pushFinding(rule, 'Detected `export default` where rule prefers named exports.');
-      continue;
-    }
-
-    // 4. async/await vs .then() check
-    if (/\basync\s*\/?\s*await\b/.test(rt) && /\.then\s*\(/.test(snippet)) {
-      pushFinding(rule, 'Detected `.then()` promise chain where rule prefers async/await.');
-      continue;
-    }
-
-    // 5. No console.log check
-    if (/\b(avoid|never|no|remove)\b.*\bconsole\.log\b/.test(rt) && /\bconsole\.log\s*\(/.test(snippet)) {
-      pushFinding(rule, 'Detected `console.log(...)` call violating production logging preference.');
-      continue;
-    }
-
-    // 6. Accessible native controls vs clickable div
-    if (/\bnative\s+button\b/.test(rt) && /<div[^>]*onClick=/i.test(snippet)) {
-      pushFinding(rule, 'Detected clickable `<div onClick=...>` instead of native `<button>`.');
-      continue;
-    }
-
-    // 7. Semicolons enforcement / omission
-    if (/\b(omit|no|avoid|never)\b.*\bsemicolon/.test(rt) && /;\s*$/m.test(snippet)) {
-      pushFinding(rule, 'Detected trailing semicolons while rule prefers omitting semicolons.');
-      continue;
-    }
-
-    // 8. Avoid `var`
-    if (/\b(avoid|never|no)\b.*\bvar\b/.test(rt) && /\bvar\s+\w+\s*=/.test(snippet)) {
-      pushFinding(rule, 'Detected `var` declaration where `const`/`let` is preferred.');
-      continue;
-    }
-
-    // 9. Generic forbidden token/call for custom domains (e.g. "Avoid `unwrap()`", "Never call eval()")
-    const forbidMatch = rule.ruleText.match(
-      /\b(?:avoid|never|forbid|ban|do not use|no)\s+(?:calling\s+|using\s+)?`?([A-Za-z_][A-Za-z0-9_.:-]{2,}(?:\(\))?)`?/i,
-    );
-    if (forbidMatch?.[1]) {
-      const rawToken = forbidMatch[1];
-      const normalized = rawToken.toLowerCase();
-      const genericWords = new Set(['using', 'calling', 'leaving', 'writing', 'default', 'explicit', 'implicit', 'nested', 'global', 'local', 'static', 'dynamic', 'mutable', 'sync', 'async', 'production', 'handlers']);
-      const looksCodeLike =
-        rule.ruleText.includes(`\`${rawToken}\``) ||
-        rawToken.endsWith('()') ||
-        rawToken.includes('.') ||
-        rawToken.includes('_');
-      if (looksCodeLike && !genericWords.has(normalized)) {
-        const escaped = rawToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = rawToken.endsWith('()')
-          ? new RegExp(`\\b${rawToken.slice(0, -2).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`, 'i')
-          : new RegExp(`\\b${escaped}\\b`, 'i');
-        if (re.test(snippet)) {
-          pushFinding(rule, `Detected forbidden pattern \`${rawToken}\` matching rule "${rule.ruleText}".`);
+    // 2. Parameterized SQLite / SQL check (inspects JS/TS template literals & Python f-strings)
+    if (/\b(parameterized|prepared)\b.*\b(sql|sqlite|quer)/.test(rt)) {
+      handledMechanically = true;
+      const badSql = scan.templateLiterals.find((tpl) =>
+        /\b(SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*\$\{/i.test(tpl.text),
+      );
+      if (badSql) {
+        pushFinding(
+          rule,
+          'Detected template-literal SQL string interpolation instead of parameterized prepared statement.',
+          locateOffset(snippet, badSql.startOffset),
+        );
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+      if (isPython) {
+        const pySqlIdx = snippet.search(/\bexecute\s*\(\s*f["'][\s\S]*?(SELECT|INSERT|UPDATE|DELETE)\b/i);
+        if (pySqlIdx !== -1) {
+          pushFinding(
+            rule,
+            'Detected f-string SQL interpolation inside execute() instead of parameterized bindings.',
+            locateOffset(snippet, pySqlIdx),
+          );
+          checkedRuleIds.add(rule.id);
           continue;
         }
       }
     }
+
+    // 3. Default vs named export check
+    if (/\bnamed\s+exports?\b/.test(rt) || /\b(avoid|no|never)\b.*\bdefault\s+exports?\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\bexport\s+default\b/);
+      if (loc) {
+        pushFinding(rule, 'Detected `export default` where rule prefers named exports.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 4. async/await vs .then() check
+    if (/\basync\s*\/?\s*await\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\.then\s*\(/);
+      if (loc) {
+        pushFinding(rule, 'Detected `.then()` promise chain where rule prefers async/await.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 5. No console.log / console.* / print() check
+    if (/\b(avoid|never|no|remove)\b.*\bconsole\.log\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\bconsole\.log\s*\(/);
+      if (loc) {
+        pushFinding(rule, 'Detected `console.log(...)` call violating production logging preference.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+    if (isPython && /\b(avoid|never|no|remove)\b.*\bprint\s*(\(\))?\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\bprint\s*\(/);
+      if (loc) {
+        pushFinding(rule, 'Detected `print(...)` call where structured logging is preferred.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 6. Accessible native controls vs clickable div
+    if (/\bnative\s+button\b/.test(rt) || /\bclickable\s+div\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /<div[^>]*onClick=/i);
+      if (loc) {
+        pushFinding(rule, 'Detected clickable `<div onClick=...>` instead of native `<button>`.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 7. Semicolons omission OR enforcement (JS/TS only)
+    if (/\b(omit|no|avoid|never)\b.*\bsemicolon/.test(rt)) {
+      handledMechanically = true;
+      if (isTsOrJs) {
+        const loc = findFirstCodeMatch(scan, /;\s*$/m);
+        if (loc) {
+          pushFinding(rule, 'Detected trailing semicolons while rule prefers omitting semicolons.', loc);
+          checkedRuleIds.add(rule.id);
+          continue;
+        }
+      }
+    } else if (/\b(always\s+use|require|enforce|include)\b.*\bsemicolon/.test(rt)) {
+      handledMechanically = true;
+      if (isTsOrJs) {
+        const codeLinesArr = scan.codeOnly.split('\n');
+        let lineOffset = 0;
+        let missingSemiLoc: { line: number; column: number; excerpt: string } | null = null;
+        for (const cl of codeLinesArr) {
+          const trimmed = cl.trimEnd();
+          if (
+            trimmed.length > 0 &&
+            /^(?:const|let|var|return|import|export\s+(?:const|let|type))\b/.test(trimmed.trimStart()) &&
+            !/[;{},:(\[]$/.test(trimmed) &&
+            !/=>$/.test(trimmed)
+          ) {
+            missingSemiLoc = locateOffset(snippet, lineOffset + trimmed.length);
+            break;
+          }
+          lineOffset += cl.length + 1;
+        }
+        if (missingSemiLoc) {
+          pushFinding(rule, 'Detected statement without trailing semicolon where rule requires semicolons.', missingSemiLoc);
+          checkedRuleIds.add(rule.id);
+          continue;
+        }
+      }
+    }
+
+    // 8. Avoid `var`
+    if (/\b(avoid|never|no)\b.*\bvar\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\bvar\s+\w+\s*=/);
+      if (loc) {
+        pushFinding(rule, 'Detected `var` declaration where `const`/`let` is preferred.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 9. Structural deep-nesting / early-guard check
+    if (
+      /\b(early\s+(?:guard|returns?)|guard\s+returns?|(?:avoid|no|prevent)\s+deep(?:ly)?\s+nest(?:ed|ing)|deep(?:ly)?\s+nest(?:ed|ing)|shallow\s+nesting)\b/.test(
+        rt,
+      )
+    ) {
+      handledMechanically = true;
+      if (scan.maxBraceNesting >= 4) {
+        pushFinding(
+          rule,
+          `Detected deep brace nesting (depth=${scan.maxBraceNesting}) where early guard returns are preferred.`,
+        );
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 10. Dangerous DOM / dynamic eval sinks
+    if (/\b(innerhtml|dangerouslysetinnerhtml|xss|raw\s+html)\b/.test(rt) && /\b(avoid|never|forbid|ban|no)\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /(\.innerHTML\s*=|dangerouslySetInnerHTML)/);
+      if (loc) {
+        pushFinding(rule, 'Detected unsafe raw HTML assignment violating DOM safety preference.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+    if (/\b(eval|new function)\b/.test(rt) && /\b(avoid|never|forbid|ban|no)\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /(\beval\s*\(|\bnew\s+Function\s*\()/);
+      if (loc) {
+        pushFinding(rule, 'Detected dynamic `eval`/`new Function` execution.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 11. @ts-ignore / @ts-nocheck ban (inspected on normalized source before comment stripping)
+    if (/@ts-ignore|@ts-nocheck/.test(rt) && /\b(avoid|never|forbid|ban|no)\b/.test(rt)) {
+      handledMechanically = true;
+      const idx = snippet.search(/@ts-(?:ignore|nocheck)\b/);
+      if (idx !== -1) {
+        pushFinding(rule, 'Detected `@ts-ignore` / `@ts-nocheck` suppression directive.', locateOffset(snippet, idx));
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 12. Explicit TypeScript return types on exported functions
+    if (/\bexplicit\s+(?:typescript\s+)?return\s+types?\b/.test(rt) && isTsOrJs) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\bexport\s+(?:async\s+)?function\s+\w+\s*\([^)]*\)\s*\{/);
+      if (loc) {
+        pushFinding(rule, 'Exported function appears to omit an explicit TypeScript return type annotation.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 13. Python bare except / wildcard import / mutable default arg
+    if (isPython && /\bbare\s+except\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /^\s*except\s*:/m);
+      if (loc) {
+        pushFinding(rule, 'Detected bare `except:` clause; catch explicit exception types instead.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+    if (isPython && /\b(wildcard\s+import|import\s+\*)\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /^\s*(?:from\s+\S+\s+)?import\s+\*/m);
+      if (loc) {
+        pushFinding(rule, 'Detected wildcard `import *`; use explicit named imports.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+    if (isPython && /\bmutable\s+default\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\bdef\s+\w+\s*\([^)]*=\s*(?:\[\]|\{\})/);
+      if (loc) {
+        pushFinding(rule, 'Detected mutable default list/dict argument in Python function signature.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 14. Rust unwrap / expect avoidance
+    if (/\b(unwrap|expect)\b/.test(rt) && /\b(avoid|never|forbid|ban|no)\b/.test(rt)) {
+      handledMechanically = true;
+      const loc = findFirstCodeMatch(scan, /\.(?:unwrap|expect)\s*\(/);
+      if (loc) {
+        pushFinding(rule, 'Detected `.unwrap()` / `.expect()` where explicit Result propagation is preferred.', loc);
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 15. Max line length rule (e.g. "Keep line length under 100 chars")
+    const lineLenMatch = rt.match(/\b(?:max(?:imum)?\s+line\s+length|lines?\s+(?:under|below|max(?:imum)?|<=))\s*(\d{2,3})\b/);
+    if (lineLenMatch?.[1]) {
+      const limit = Number(lineLenMatch[1]);
+      if (limit >= 60 && limit <= 200) {
+        handledMechanically = true;
+        const lines = snippet.split('\n');
+        let offset = 0;
+        for (const ln of lines) {
+          if (ln.length > limit && !ln.includes('http://') && !ln.includes('https://')) {
+            pushFinding(
+              rule,
+              `Line length (${ln.length}) exceeds rule limit (${limit} characters).`,
+              locateOffset(snippet, offset + limit),
+            );
+            break;
+          }
+          offset += ln.length + 1;
+        }
+        checkedRuleIds.add(rule.id);
+        continue;
+      }
+    }
+
+    // 16. Generalized forbidden/replaced code tokens from arbitrary rules ("Avoid foo()", "Prefer X over bar")
+    const avoidedTokens = extractAvoidedCodeTokens(rule.ruleText);
+    if (avoidedTokens.length > 0) {
+      handledMechanically = true;
+      let matchedToken = false;
+      for (const rawToken of avoidedTokens) {
+        const cleanBase = rawToken.replace(/\(\)$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = rawToken.endsWith('()')
+          ? new RegExp(`\\b${cleanBase}\\s*\\(`, 'i')
+          : new RegExp(`\\b${cleanBase}\\b`, 'i');
+        const loc = findFirstCodeMatch(scan, re);
+        if (loc) {
+          pushFinding(rule, `Detected avoided pattern \`${rawToken}\` matching rule "${rule.ruleText}".`, loc);
+          matchedToken = true;
+          break;
+        }
+      }
+      checkedRuleIds.add(rule.id);
+      if (matchedToken) continue;
+    }
+
+    if (handledMechanically) {
+      checkedRuleIds.add(rule.id);
+    } else {
+      advisoryRuleIds.add(rule.id);
+    }
   }
 
-  const fpLower = (params.filePath ?? '').toLowerCase();
-  const queryTerms = `${params.taskQuery ?? ''} ${params.filePath ?? ''} ${snippet.slice(0, 300)}`
+  const queryTerms = `${params.taskQuery ?? ''} ${params.filePath ?? ''} ${scan.codeOnly.slice(0, 300)}`
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
@@ -1186,15 +1714,28 @@ export function verifyPatchAgainstTaste(params: {
     }));
 
   const compliant = violations.length === 0;
+  const coverage = {
+    automaticallyChecked: checkedRuleIds.size,
+    advisoryOnly: advisoryRuleIds.size,
+    checkedRuleIds: Array.from(checkedRuleIds),
+    advisoryRuleIds: Array.from(advisoryRuleIds),
+  };
   const summary = compliant
-    ? `Compliant across ${active.length} active rules (${warnings.length} advisory hint warning(s)).`
-    : `Detected ${violations.length} enforced violation(s) and ${warnings.length} hint warning(s) across ${active.length} active rules.`;
+    ? `Compliant across ${active.length} active rules (${coverage.automaticallyChecked} mechanically checked, ${coverage.advisoryOnly} advisory; ${warnings.length} warning(s), ${scan.codeLines} code line(s) scanned).`
+    : `Detected ${violations.length} enforced violation(s) and ${warnings.length} hint warning(s) (${coverage.automaticallyChecked}/${active.length} rules mechanically checked).`;
 
   return {
     compliant,
     checkedRulesCount: active.length,
     violations,
     warnings,
+    coverage,
+    scannedMetrics: {
+      totalLines: scan.totalLines,
+      codeLines: scan.codeLines,
+      commentLines: scan.commentLines,
+      maxBraceNesting: scan.maxBraceNesting,
+    },
     relevantMicroSkills,
     summary,
   };

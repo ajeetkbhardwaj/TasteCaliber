@@ -8,11 +8,15 @@ import type {
 } from '../src/engine/types.ts';
 import {
   compileTasteMarkdown,
+  computeSemanticVector,
   deterministicExtractSignal,
   lintTasteMarkdown,
   normalizeRuleKey,
 } from '../src/engine/taste1.ts';
+import { validateProviderBaseUrl } from '../src/engine/urlSafety.ts';
 import { listProviders } from './db.ts';
+
+export { validateProviderBaseUrl };
 
 function buildHeaders(provider: ProviderConfig): Record<string, string> {
   const headers: Record<string, string> = {
@@ -56,7 +60,19 @@ export async function testProviderConnectivity(
   }
 
   const started = Date.now();
-  const base = provider.baseUrl.replace(/\/+$/, '');
+  let base: string;
+  try {
+    base = validateProviderBaseUrl(provider.baseUrl, provider.kind);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Invalid provider URL';
+    db.prepare('UPDATE providers SET last_status = ?, last_latency_ms = ?, last_error = ? WHERE id = ?').run(
+      'unreachable',
+      0,
+      msg,
+      provider.id,
+    );
+    return { ok: false, status: 'unreachable', latencyMs: 0, message: msg };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5500);
 
@@ -164,11 +180,15 @@ export function updateProviderSettings(
     throw new Error(`Provider "${providerId}" not found`);
   }
 
+  const nextBaseUrl = updates.baseUrl?.trim()
+    ? validateProviderBaseUrl(updates.baseUrl.trim(), target.kind)
+    : target.baseUrl;
+
   db.prepare(
     `UPDATE providers SET name = ?, base_url = ?, model_id = ?, env_var_name = ? WHERE id = ?`,
   ).run(
     updates.name?.trim() || target.name,
-    updates.baseUrl?.trim() || target.baseUrl,
+    nextBaseUrl,
     updates.modelId?.trim() || target.modelId,
     updates.envVarName !== undefined ? updates.envVarName.trim() : target.envVarName,
     target.id,
@@ -218,7 +238,12 @@ export async function runStep1InputExtraction(
   for (const provider of chain) {
     tried.push(`${provider.name}:${provider.modelId}`);
     const started = Date.now();
-    const base = provider.baseUrl.replace(/\/+$/, '');
+    let base: string;
+    try {
+      base = validateProviderBaseUrl(provider.baseUrl, provider.kind);
+    } catch {
+      continue;
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4500);
 
@@ -334,7 +359,17 @@ export async function runStep3OutputWriter(
   }
 
   // Attempt concise LLM markdown merge/polish, strictly gated by lintTasteMarkdown
-  const base = primary.baseUrl.replace(/\/+$/, '');
+  let base: string;
+  try {
+    base = validateProviderBaseUrl(primary.baseUrl, primary.kind);
+  } catch {
+    return {
+      markdownPreview: baseMarkdown,
+      writerMode: 'deterministic',
+      modelUsed: 'taste-markdown-compiler-v1',
+      latencyMs: Math.max(1, Date.now() - started),
+    };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4500);
 
@@ -393,5 +428,89 @@ export async function runStep3OutputWriter(
     writerMode: 'deterministic',
     modelUsed: 'taste-markdown-compiler-v1',
     latencyMs: Math.max(1, Date.now() - started),
+  };
+}
+
+/**
+ * Generates an embedding vector for semantic deduplication & retrieval.
+ * Uses NVIDIA NIM `/embeddings` (when NVIDIA_API_KEY is configured) or ready Local Ollama `/api/embed`,
+ * falling back instantaneously to zero-latency deterministic `computeSemanticVector(text)`.
+ */
+export async function computeRuleEmbeddingWithFallback(
+  db: DatabaseSync,
+  text: string,
+): Promise<{ vector: number[]; mode: 'neural' | 'deterministic'; modelUsed: string }> {
+  const clean = text.trim();
+  if (!clean) {
+    return { vector: computeSemanticVector(''), mode: 'deterministic', modelUsed: 'taste-semantic-hash-128' };
+  }
+
+  const providers = listProviders(db);
+  const nvidia = providers.find((p) => p.kind === 'nvidia' && p.hasKeyConfigured);
+  if (nvidia) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const base = validateProviderBaseUrl(nvidia.baseUrl, nvidia.kind);
+      const res = await fetch(`${base}/embeddings`, {
+        method: 'POST',
+        headers: buildHeaders(nvidia),
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: 'nvidia/nv-embedqa-e5-v5',
+          input: clean,
+          input_type: 'passage',
+        }),
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const json = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
+        const emb = json.data?.[0]?.embedding;
+        if (Array.isArray(emb) && emb.length > 0) {
+          return { vector: emb, mode: 'neural', modelUsed: 'nvidia/nv-embedqa-e5-v5' };
+        }
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+
+  const localReady = providers.find((p) => p.kind === 'local' && p.lastStatus === 'ready');
+  if (localReady) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    try {
+      const validatedLocal = validateProviderBaseUrl(localReady.baseUrl, localReady.kind);
+      const rootUrl = validatedLocal.replace(/\/v1\/?$/, '').replace(/\/+$/, '');
+      const res = await fetch(`${rootUrl}/api/embed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: process.env.LOCAL_EMBED_MODEL || 'nomic-embed-text',
+          input: clean,
+        }),
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const json = (await res.json()) as { embeddings?: number[][] };
+        const emb = json.embeddings?.[0];
+        if (Array.isArray(emb) && emb.length > 0) {
+          return {
+            vector: emb,
+            mode: 'neural',
+            modelUsed: process.env.LOCAL_EMBED_MODEL || 'nomic-embed-text',
+          };
+        }
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    vector: computeSemanticVector(clean),
+    mode: 'deterministic',
+    modelUsed: 'taste-semantic-hash-128',
   };
 }

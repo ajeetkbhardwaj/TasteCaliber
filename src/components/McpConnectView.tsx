@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Copy, Check, Terminal, Play, Bot } from 'lucide-react';
+import { Copy, Check, Terminal, Play, Bot, FileCode2, Upload, Download } from 'lucide-react';
 
 type AgentClientId = 'opencode' | 'claude-code' | 'cursor' | 'windsurf' | 'cline' | 'zed';
 
@@ -133,11 +133,37 @@ const MCP_TOOLS = [
       description: 'Rust ownership, clippy, cargo, and async tokio guidelines',
       keywords: ['cargo', 'clippy', 'tokio', 'unwrap', 'borrow'],
       fileExtensions: ['.rs', '.toml'],
+      conflictAxes: [['unwrap', 'result propagation']],
+    },
+  },
+  {
+    name: 'taste_import_rules',
+    description: 'Import preferences and commands from SKILL.md, AGENTS.md, CLAUDE.md, or .cursorrules',
+    sampleArgs: {
+      fileName: '.cursorrules',
+      scope: 'project',
+      content: '- Always validate Express API payloads with zod schemas\n- Run `npx tsx --test src/engine/taste1.test.ts` before committing',
+    },
+  },
+  {
+    name: 'taste_export_skill',
+    description: 'Compile active preferences & micro-skills into agentskills.io SKILL.md + AGENTS.md',
+    sampleArgs: {
+      skillName: 'tastecaliber-rules',
+      scope: 'all',
+      maxTokens: 1200,
+      writeToDisk: false,
     },
   },
 ];
 
-export function McpConnectView({ onSignalProcessed }: { onSignalProcessed: () => Promise<void> }) {
+export function McpConnectView({
+  onSignalProcessed,
+  activeWorkspace,
+}: {
+  onSignalProcessed: () => Promise<void>;
+  activeWorkspace?: string;
+}) {
   const [selectedAgent, setSelectedAgent] = useState<AgentClientId>('opencode');
   const [transportMode, setTransportMode] = useState<'http' | 'stdio'>('http');
   const [copied, setCopied] = useState(false);
@@ -149,6 +175,17 @@ export function McpConnectView({ onSignalProcessed }: { onSignalProcessed: () =>
   const [rpcError, setRpcError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [simulating, setSimulating] = useState(false);
+
+  // Agent Skill Bridge state
+  const [importFileName, setImportFileName] = useState('.cursorrules');
+  const [importContent, setImportContent] = useState(
+    '- Always validate Express request bodies with explicit zod schemas\n- Prefer parameterized SQLite prepared statements exclusively',
+  );
+  const [importingSkill, setImportingSkill] = useState(false);
+  const [exportingSkill, setExportingSkill] = useState(false);
+  const [writeSkillToDisk, setWriteSkillToDisk] = useState(false);
+  const [bridgeResult, setBridgeResult] = useState<string | null>(null);
+  const [bridgeNotice, setBridgeNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
   const httpUrl = `${origin}/mcp`;
@@ -284,14 +321,26 @@ export function McpConnectView({ onSignalProcessed }: { onSignalProcessed: () =>
       });
 
       const text = await res.text();
+      if (!res.ok) {
+        setRpcError(`MCP endpoint returned HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ''}`);
+      }
       try {
-        const parsed = JSON.parse(text);
+        const parsed = JSON.parse(text) as {
+          error?: { message?: string };
+          result?: { isError?: boolean; content?: Array<{ text?: string }> };
+        };
         setRpcResponse(JSON.stringify(parsed, null, 2));
+        if (res.ok && parsed?.error?.message) {
+          setRpcError(parsed.error.message);
+        } else if (res.ok && parsed?.result?.isError) {
+          const errText = parsed.result.content?.[0]?.text || 'MCP tool returned an error.';
+          setRpcError(errText.slice(0, 220));
+        }
       } catch {
         setRpcResponse(text);
       }
 
-      if (selectedTool === 'taste_record_signal' || method === 'tools/call') {
+      if (res.ok && (selectedTool === 'taste_record_signal' || method === 'tools/call')) {
         await onSignalProcessed();
       }
     } catch (err) {
@@ -322,7 +371,16 @@ export function McpConnectView({ onSignalProcessed }: { onSignalProcessed: () =>
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params }),
       });
-      const json = await res.json();
+      const raw = await res.text();
+      let json: Record<string, any> = {};
+      try {
+        json = JSON.parse(raw) as Record<string, any>;
+      } catch {
+        throw new Error(`MCP endpoint returned non-JSON HTTP ${res.status}`);
+      }
+      if (!res.ok) {
+        throw new Error(json?.error?.message || `MCP endpoint returned HTTP ${res.status}`);
+      }
       return { json, latencyMs: Math.round(performance.now() - t0) };
     };
 
@@ -479,19 +537,19 @@ export function McpConnectView({ onSignalProcessed }: { onSignalProcessed: () =>
         </div>
 
         <div className="pt-2 border-t border-slate-200 space-y-2">
-          <h3 className="text-xs font-semibold text-slate-800">Exposed MCP Capabilities (18 Annotated Tools · 6 Resources · 2 Prompts)</h3>
+          <h3 className="text-xs font-semibold text-slate-800">Exposed MCP Capabilities (20 Annotated Tools · 6 Resources · 2 Prompts)</h3>
           <ul className="space-y-1.5 text-xs text-slate-600">
             <li>
-              <span className="font-mono text-slate-900">taste_get_context</span> &amp; <span className="font-mono text-slate-900">taste_verify_patch</span> · Token-true budgeted injection &amp; pre-flight code compliance checks
+              <span className="font-mono text-slate-900">taste_get_context</span> &amp; <span className="font-mono text-slate-900">taste_verify_patch</span> · Token-true budgeted injection &amp; comment-safe line-level compliance checks
             </li>
             <li>
-              <span className="font-mono text-slate-900">taste_record_signal</span> &amp; <span className="font-mono text-slate-900">taste_register_domain</span> · 4-step pipeline + failure-loop guard + extensible custom domains
+              <span className="font-mono text-slate-900">taste_record_signal</span> &amp; <span className="font-mono text-slate-900">taste_register_domain</span> · 4-step pipeline + loop guard + persistent custom domain conflict axes
             </li>
             <li>
-              <span className="font-mono text-slate-900">taste_list_providers</span> &amp; <span className="font-mono text-slate-900">taste_set_provider</span> · Switch NVIDIA NIM fast models, OpenRouter, or local inference engines from your agent
+              <span className="font-mono text-slate-900">taste_import_rules</span> &amp; <span className="font-mono text-slate-900">taste_export_skill</span> · Bidirectional <span className="font-mono">SKILL.md</span>, <span className="font-mono">AGENTS.md</span>, <span className="font-mono">CLAUDE.md</span> &amp; <span className="font-mono">.cursorrules</span> bridge
             </li>
             <li>
-              <span className="font-mono text-slate-900">taste://domains</span> &amp; <span className="font-mono text-slate-900">taste://category/&#123;category&#125;</span> · Discoverable domain slices &amp; micro-skill resources
+              <span className="font-mono text-slate-900">taste_list_providers</span> &amp; <span className="font-mono text-slate-900">taste://domains</span> · Switch NVIDIA NIM, OpenRouter, or local models &amp; query domain slices
             </li>
           </ul>
         </div>
@@ -586,6 +644,171 @@ export function McpConnectView({ onSignalProcessed }: { onSignalProcessed: () =>
           >
             {rpcResponse || '// Execute tools/list or tools/call to inspect live MCP server output'}
           </pre>
+        </div>
+      </section>
+
+      {/* Bidirectional Agent Skill & Rule Bridge */}
+      <section className="xl:col-span-12 bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 inline-flex items-center gap-2">
+              <FileCode2 className="w-4 h-4 text-slate-700" />
+              Agent Skill Bridge (SKILL.md · AGENTS.md · CLAUDE.md · .cursorrules)
+            </h2>
+            <p className="mt-1 text-xs text-slate-600">
+              Import existing team rule files into TasteCaliber or compile your calibrated rules into an agentskills.io <span className="font-mono">SKILL.md</span> bundle.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={writeSkillToDisk}
+                onChange={(e) => setWriteSkillToDisk(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              Write <span className="font-mono">.agents/skills/</span> to disk
+            </label>
+            <button
+              type="button"
+              disabled={exportingSkill}
+              onClick={async () => {
+                setExportingSkill(true);
+                setBridgeNotice(null);
+                try {
+                  const res = await fetch('/api/skills/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      skillName: 'tastecaliber-rules',
+                      scope: 'all',
+                      workspaceId: activeWorkspace && activeWorkspace !== 'all' ? activeWorkspace : undefined,
+                      maxTokens: 1200,
+                      writeToDisk: writeSkillToDisk,
+                    }),
+                  });
+                  const json = (await res.json().catch(() => ({}))) as {
+                    error?: string;
+                    bundle?: { skillMarkdown?: string; ruleCount?: number; microSkillCount?: number; estimatedTokens?: number };
+                    writtenPaths?: string[];
+                  };
+                  if (!res.ok) {
+                    setBridgeNotice({ type: 'err', text: json.error || 'Skill export failed.' });
+                  } else {
+                    setBridgeResult(json.bundle?.skillMarkdown || '');
+                    const diskInfo =
+                      Array.isArray(json.writtenPaths) && json.writtenPaths.length > 0
+                        ? ` · Written to ${json.writtenPaths.join(', ')}`
+                        : '';
+                    setBridgeNotice({
+                      type: 'ok',
+                      text: `Exported ${json.bundle?.ruleCount ?? 0} rule(s) & ${json.bundle?.microSkillCount ?? 0} micro-skill(s) (~${json.bundle?.estimatedTokens ?? 0} tokens)${diskInfo}.`,
+                    });
+                  }
+                } catch {
+                  setBridgeNotice({ type: 'err', text: 'Network error during skill export.' });
+                } finally {
+                  setExportingSkill(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {exportingSkill ? 'Exporting...' : 'Export SKILL.md'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="skill-import-filename" className="text-xs font-medium text-slate-700">
+                Import Existing Rules Document
+              </label>
+              <input
+                id="skill-import-filename"
+                type="text"
+                value={importFileName}
+                onChange={(e) => setImportFileName(e.target.value)}
+                placeholder=".cursorrules or AGENTS.md"
+                className="px-2.5 py-1 text-xs font-mono border border-slate-200 rounded bg-white w-44"
+              />
+            </div>
+            <textarea
+              rows={6}
+              value={importContent}
+              onChange={(e) => setImportContent(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+            />
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-500">
+                Extracts bullet preferences &amp; CLI command micro-skills.
+              </span>
+              <button
+                type="button"
+                disabled={importingSkill}
+                onClick={async () => {
+                  setImportingSkill(true);
+                  setBridgeNotice(null);
+                  try {
+                    const res = await fetch('/api/skills/import', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        fileName: importFileName,
+                        content: importContent,
+                        scope: 'project',
+                        workspaceId: activeWorkspace && activeWorkspace !== 'all' ? activeWorkspace : undefined,
+                      }),
+                    });
+                    const json = (await res.json().catch(() => ({}))) as {
+                      error?: string;
+                      format?: string;
+                      learnedCount?: number;
+                      microSkillCount?: number;
+                      skippedNoise?: number;
+                    };
+                    if (!res.ok) {
+                      setBridgeNotice({ type: 'err', text: json.error || 'Import failed.' });
+                    } else {
+                      setBridgeNotice({
+                        type: 'ok',
+                        text: `Imported (${json.format}): ${json.learnedCount ?? 0} preference(s), ${json.microSkillCount ?? 0} micro-skill(s), ${json.skippedNoise ?? 0} skipped.`,
+                      });
+                      await onSignalProcessed();
+                    }
+                  } catch {
+                    setBridgeNotice({ type: 'err', text: 'Network error while importing rules.' });
+                  } finally {
+                    setImportingSkill(false);
+                  }
+                }}
+                className="px-3 py-1.5 text-xs font-medium text-slate-900 bg-slate-100 border border-slate-200 rounded-md hover:bg-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {importingSkill ? 'Importing...' : 'Import Rules'}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-slate-700">Compiled SKILL.md Preview</p>
+            <pre className="p-4 bg-slate-950 text-slate-100 rounded-lg text-xs font-mono overflow-x-auto h-44 leading-relaxed whitespace-pre-wrap">
+              {bridgeResult || '// Click "Export SKILL.md" to compile an agentskills.io skill bundle'}
+            </pre>
+            {bridgeNotice && (
+              <p
+                role={bridgeNotice.type === 'err' ? 'alert' : 'status'}
+                className={`text-xs border rounded px-3 py-1.5 ${
+                  bridgeNotice.type === 'err'
+                    ? 'text-red-800 bg-red-50 border-red-200'
+                    : 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                }`}
+              >
+                {bridgeNotice.text}
+              </p>
+            )}
+          </div>
         </div>
       </section>
     </div>

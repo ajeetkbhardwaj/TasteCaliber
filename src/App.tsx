@@ -9,6 +9,7 @@ import {
   Menu,
   X,
   Plus,
+  FolderGit2,
 } from 'lucide-react';
 import { OverviewData } from './types/api';
 import { OverviewView } from './components/OverviewView';
@@ -38,10 +39,16 @@ function readHashTab(): ActiveTab {
 
 export default function App() {
   const [activeTab, setActiveTabState] = useState<ActiveTab>(readHashTab);
+  const [activeWorkspace, setActiveWorkspace] = useState<string>('all');
+  const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [newWorkspaceName, setNewWorkspaceName] = useState('');
+  const [savingWorkspace, setSavingWorkspace] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [data, setData] = useState<OverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const setActiveTab = useCallback((tab: ActiveTab) => {
     setActiveTabState(tab);
@@ -50,9 +57,11 @@ export default function App() {
     }
   }, []);
 
-  const fetchOverview = useCallback(async () => {
+  const fetchOverview = useCallback(async (wsOverride?: string) => {
+    const targetWs = wsOverride ?? activeWorkspace;
     try {
-      const res = await fetch('/api/overview');
+      const qs = targetWs && targetWs !== 'all' ? `?workspaceId=${encodeURIComponent(targetWs)}` : '';
+      const res = await fetch(`/api/overview${qs}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as OverviewData;
       setData(json);
@@ -62,7 +71,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeWorkspace]);
 
   useEffect(() => {
     fetchOverview();
@@ -74,25 +83,71 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
+  const assertOk = async (res: Response, fallbackMsg: string) => {
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(body.error || fallbackMsg);
+    }
+  };
+
+  const handleCreateWorkspace = async () => {
+    const trimmed = newWorkspaceName.trim();
+    if (trimmed.length < 2) {
+      setActionError('Workspace name must be at least 2 characters.');
+      return;
+    }
+    setSavingWorkspace(true);
+    setActionError(null);
+    try {
+      const res = await fetch('/api/workspaces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceId: trimmed }),
+      });
+      await assertOk(res, 'Failed to create workspace');
+      const created = (await res.json()) as { workspaceId: string };
+      setNewWorkspaceName('');
+      setCreatingWorkspace(false);
+      setActiveWorkspace(created.workspaceId);
+      await fetchOverview(created.workspaceId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to create workspace');
+    } finally {
+      setSavingWorkspace(false);
+    }
+  };
+
   const handleFeedback = async (learningId: string, feedback: 'accept' | 'reject') => {
-    await fetch(`/api/learnings/${learningId}/feedback`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedback }),
-    });
-    await fetchOverview();
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/learnings/${learningId}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feedback }),
+      });
+      await assertOk(res, 'Failed to apply RL feedback');
+      await fetchOverview();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to apply RL feedback');
+    }
   };
 
   const handleResolveConflict = async (
     learningId: string,
     resolution: 'keep_existing' | 'accept_new' | 'keep_both',
   ) => {
-    await fetch(`/api/learnings/${learningId}/resolve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ resolution }),
-    });
-    await fetchOverview();
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/learnings/${learningId}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resolution }),
+      });
+      await assertOk(res, 'Failed to resolve conflict');
+      await fetchOverview();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to resolve conflict');
+    }
   };
 
   const handleSyncPackages = async (
@@ -100,11 +155,18 @@ export default function App() {
     fromScope: TasteScope,
     toScope: TasteScope,
   ) => {
-    await fetch('/api/packages/sync', {
+    setActionError(null);
+    const res = await fetch('/api/packages/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, fromScope, toScope }),
+      body: JSON.stringify({
+        action,
+        fromScope,
+        toScope,
+        workspaceId: activeWorkspace !== 'all' ? activeWorkspace : undefined,
+      }),
     });
+    await assertOk(res, 'Package sync failed');
     await fetchOverview();
   };
 
@@ -175,7 +237,7 @@ export default function App() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav aria-label="Mobile navigation" className="p-3 space-y-1">
+            <nav aria-label="Mobile navigation" className="p-3 space-y-1 flex-1">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
@@ -197,6 +259,27 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-4 border-t border-slate-200 space-y-2">
+              <label htmlFor="mobile-workspace-select" className="block text-xs font-medium text-slate-600">
+                Workspace Namespace
+              </label>
+              <select
+                id="mobile-workspace-select"
+                value={activeWorkspace}
+                onChange={(e) => {
+                  setActiveWorkspace(e.target.value);
+                  setMobileMenuOpen(false);
+                }}
+                className="w-full px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200 rounded-lg"
+              >
+                <option value="all">All Workspaces</option>
+                {(data?.workspaces ?? []).map((ws) => (
+                  <option key={ws.namespace} value={ws.namespace}>
+                    {ws.namespace} ({ws.learningCount})
+                  </option>
+                ))}
+              </select>
+            </div>
           </aside>
         </div>
       )}
@@ -220,17 +303,99 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('signals')}
-            className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Record Signal
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="hidden sm:flex items-center gap-1.5">
+              <FolderGit2 className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+              <label htmlFor="workspace-select" className="sr-only">
+                Active workspace namespace
+              </label>
+              <select
+                id="workspace-select"
+                value={activeWorkspace}
+                onChange={(e) => setActiveWorkspace(e.target.value)}
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg max-w-[180px]"
+              >
+                <option value="all">All Workspaces</option>
+                {(data?.workspaces ?? []).map((ws) => (
+                  <option key={ws.namespace} value={ws.namespace}>
+                    {ws.namespace} ({ws.learningCount})
+                  </option>
+                ))}
+              </select>
+              {creatingWorkspace ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    aria-label="New workspace name"
+                    value={newWorkspaceName}
+                    onChange={(e) => setNewWorkspaceName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateWorkspace();
+                      } else if (e.key === 'Escape') {
+                        setCreatingWorkspace(false);
+                      }
+                    }}
+                    placeholder="repo-slug"
+                    className="w-28 px-2 py-1 text-xs font-mono border border-slate-300 rounded-md bg-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingWorkspace}
+                    onClick={handleCreateWorkspace}
+                    className="px-2.5 py-1 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                  >
+                    Add
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Cancel new workspace"
+                    onClick={() => setCreatingWorkspace(false)}
+                    className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCreatingWorkspace(true)}
+                  className="px-2 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                >
+                  + Workspace
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('signals')}
+              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Record Signal
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-8 max-w-[1280px] w-full mx-auto">
+          {actionError && (
+            <div
+              role="alert"
+              className="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800 flex items-center justify-between gap-3"
+            >
+              <span>{actionError}</span>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => setActionError(null)}
+                className="p-1 text-red-700 hover:text-red-900 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           {loading && !data ? (
             <div className="space-y-4">
               <div className="h-24 bg-white border border-slate-200 rounded-lg animate-pulse" />
@@ -243,7 +408,12 @@ export default function App() {
           ) : data ? (
             <>
               {activeTab === 'overview' && (
-                <OverviewView data={data} onNavigate={setActiveTab} onRefresh={fetchOverview} />
+                <OverviewView
+                  data={data}
+                  activeWorkspace={activeWorkspace}
+                  onNavigate={setActiveTab}
+                  onRefresh={() => fetchOverview()}
+                />
               )}
               {activeTab === 'profile' && (
                 <ProfileView
@@ -251,18 +421,24 @@ export default function App() {
                   packages={data.packages}
                   lintResults={data.lintResults}
                   domainPacks={data.domainPacks}
+                  activeWorkspace={activeWorkspace}
                   onFeedback={handleFeedback}
                   onResolveConflict={handleResolveConflict}
                   onSyncPackages={handleSyncPackages}
-                  onRefresh={fetchOverview}
+                  onRefresh={() => fetchOverview()}
                 />
               )}
-              {activeTab === 'signals' && <SignalLabView onSignalProcessed={fetchOverview} />}
+              {activeTab === 'signals' && (
+                <SignalLabView
+                  activeWorkspace={activeWorkspace}
+                  onSignalProcessed={() => fetchOverview()}
+                />
+              )}
               {activeTab === 'economics' && (
                 <EconomicsView
                   economics={data.economics}
                   microSkills={data.microSkills}
-                  onRefresh={fetchOverview}
+                  onRefresh={() => fetchOverview()}
                 />
               )}
               {activeTab === 'providers' && (
@@ -271,10 +447,15 @@ export default function App() {
                   nvidiaFastModels={data.nvidiaFastModels}
                   openRouterFreeModels={data.openRouterFreeModels}
                   metaRlConfig={data.metaRlConfig}
-                  onRefresh={fetchOverview}
+                  onRefresh={() => fetchOverview()}
                 />
               )}
-              {activeTab === 'mcp' && <McpConnectView onSignalProcessed={fetchOverview} />}
+              {activeTab === 'mcp' && (
+                <McpConnectView
+                  activeWorkspace={activeWorkspace}
+                  onSignalProcessed={() => fetchOverview()}
+                />
+              )}
             </>
           ) : null}
         </main>

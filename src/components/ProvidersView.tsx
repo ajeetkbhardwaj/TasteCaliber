@@ -35,40 +35,77 @@ export function ProvidersView({
   const [baseUrl, setBaseUrl] = useState('http://localhost:8000/v1');
   const [modelId, setModelId] = useState('qwen2.5-coder-7b-instruct');
   const [envVarName, setEnvVarName] = useState('');
+  const [actionError, setActionError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const handleActivate = async (id: string, role: ProviderRole, overrideModelId?: string) => {
-    await fetch(`/api/providers/${id}/activate`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ role, modelId: overrideModelId }),
-    });
-    await onRefresh();
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/providers/${id}/activate`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role, modelId: overrideModelId }),
+      });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(j.error || 'Failed to activate provider.');
+        return;
+      }
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Network error updating provider.');
+    }
   };
 
   const handleApplyPreset = async (preset: ModelPreset, targetKind: 'nvidia' | 'openrouter') => {
     const existing =
       providers.find((p) => p.kind === targetKind && p.modelId === preset.modelId) ??
       providers.find((p) => p.kind === targetKind);
-    if (!existing) return;
+    if (!existing) {
+      setActionError(`No ${targetKind} provider configured to apply preset.`);
+      return;
+    }
     await handleActivate(existing.id, preset.recommendedRole, preset.modelId);
   };
 
   const handleSaveProviderEdit = async (id: string) => {
-    if (!editModelId.trim() || !editBaseUrl.trim()) return;
-    await fetch(`/api/providers/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ modelId: editModelId.trim(), baseUrl: editBaseUrl.trim() }),
-    });
-    setEditingProviderId(null);
-    await onRefresh();
+    if (!editModelId.trim() || !editBaseUrl.trim()) {
+      setActionError('Model ID and Base URL are both required when editing a provider.');
+      return;
+    }
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/providers/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId: editModelId.trim(), baseUrl: editBaseUrl.trim() }),
+      });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(j.error || 'Failed to update provider settings.');
+        return;
+      }
+      setEditingProviderId(null);
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Network error updating provider.');
+    }
   };
 
   const handleDeleteProvider = async (id: string) => {
-    await fetch(`/api/providers/${id}`, { method: 'DELETE' });
-    await onRefresh();
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/providers/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(j.error || 'Cannot delete provider.');
+        return;
+      }
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Network error deleting provider.');
+    }
   };
 
   const handleTest = async (id: string) => {
@@ -76,9 +113,11 @@ export function ProvidersView({
     setTestResult(null);
     try {
       const res = await fetch(`/api/providers/${id}/test`, { method: 'POST' });
-      const json = await res.json();
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
       setTestResult({ id, ok: Boolean(json.ok), message: json.message || 'Checked' });
       await onRefresh();
+    } catch (err) {
+      setTestResult({ id, ok: false, message: err instanceof Error ? err.message : 'Connection test failed' });
     } finally {
       setTestingId(null);
     }
@@ -112,6 +151,8 @@ export function ProvidersView({
       }
       setName('');
       await onRefresh();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Network error adding provider.');
     } finally {
       setSaving(false);
     }
@@ -126,9 +167,9 @@ export function ProvidersView({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="max-w-2xl">
             <p className="text-xs font-mono text-slate-300">Step 2 · Non-Swappable Decision Model</p>
-            <h2 className="mt-1 text-base font-semibold text-white">taste-1 Meta Neuro-Symbolic Classifier</h2>
+            <h2 className="mt-1 text-base font-semibold text-white">Taste Meta Neuro-Symbolic Classifier</h2>
             <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
-              LLMs only handle text extraction (Step 1) and markdown synthesis (Step 3). taste-1 runs locally with zero token cost, fixed taxonomy enforcement, and calibrated Meta-RL confidence bounds.
+              LLMs only handle text extraction (Step 1) and markdown synthesis (Step 3). Taste runs locally with zero token cost, fixed taxonomy enforcement, and calibrated Meta-RL confidence bounds.
             </p>
           </div>
           <div className="grid grid-cols-3 divide-x divide-slate-700 text-xs font-mono tabular-nums pt-1">
@@ -249,6 +290,12 @@ export function ProvidersView({
           </div>
           <span className="text-xs text-slate-500 font-mono">Offline fallback always ready</span>
         </div>
+
+        {actionError && (
+          <div role="alert" className="mx-6 mt-4 p-3 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg">
+            {actionError}
+          </div>
+        )}
 
         <ul className="divide-y divide-slate-200">
           {providers.map((p) => {

@@ -61,20 +61,36 @@ export function EconomicsView({ economics, microSkills, onRefresh }: EconomicsVi
   };
 
   const handleCorroborate = async (id: string) => {
+    setError(null);
     setBusyId(id);
     try {
-      await fetch(`/api/micro-skills/${id}/corroborate`, { method: 'POST' });
+      const res = await fetch(`/api/micro-skills/${id}/corroborate`, { method: 'POST' });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(j.error || 'Failed to corroborate micro-skill.');
+        return;
+      }
       await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error corroborating micro-skill.');
     } finally {
       setBusyId(null);
     }
   };
 
   const handleRetire = async (id: string) => {
+    setError(null);
     setBusyId(id);
     try {
-      await fetch(`/api/micro-skills/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/micro-skills/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(j.error || 'Failed to retire micro-skill.');
+        return;
+      }
       await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error retiring micro-skill.');
     } finally {
       setBusyId(null);
     }

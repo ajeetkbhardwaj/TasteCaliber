@@ -4,27 +4,37 @@ import { OverviewData } from '../types/api';
 
 interface OverviewViewProps {
   data: OverviewData;
+  activeWorkspace?: string;
   onNavigate: (tab: 'overview' | 'profile' | 'signals' | 'economics' | 'providers' | 'mcp') => void;
   onRefresh: () => Promise<void>;
 }
 
-export function OverviewView({ data, onNavigate, onRefresh }: OverviewViewProps) {
+export function OverviewView({ data, activeWorkspace, onNavigate, onRefresh }: OverviewViewProps) {
   const [toggling, setToggling] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const learningEnabled =
     data.settings?.tasteLearningProject !== 'false' && data.settings?.tasteLearningUser !== 'false';
 
   const handleToggleLearning = async () => {
     setToggling(true);
+    setActionError(null);
     try {
       const next = !learningEnabled;
-      await fetch('/api/settings', {
+      const res = await fetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tasteLearningProject: next, tasteLearningUser: next }),
       });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(body.error || 'Failed to update learning toggle.');
+        return;
+      }
       await onRefresh();
+    } catch {
+      setActionError('Network error while updating learning toggle.');
     } finally {
       setToggling(false);
     }
@@ -32,19 +42,33 @@ export function OverviewView({ data, onNavigate, onRefresh }: OverviewViewProps)
 
   const handleExportJson = async () => {
     setExporting(true);
+    setActionError(null);
     try {
-      const res = await fetch('/api/export');
-      if (!res.ok) return;
+      const qs =
+        activeWorkspace && activeWorkspace !== 'all'
+          ? `?workspaceId=${encodeURIComponent(activeWorkspace)}`
+          : '';
+      const res = await fetch(`/api/export${qs}`);
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(body.error || 'Failed to export profile JSON.');
+        return;
+      }
       const payload = await res.json();
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'tastecaliber-profile.json';
+      a.download =
+        activeWorkspace && activeWorkspace !== 'all'
+          ? `tastecaliber-${activeWorkspace}.json`
+          : 'tastecaliber-profile.json';
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
+    } catch {
+      setActionError('Network error while exporting profile JSON.');
     } finally {
       setExporting(false);
     }
@@ -68,6 +92,11 @@ export function OverviewView({ data, onNavigate, onRefresh }: OverviewViewProps)
 
   return (
     <div className="space-y-8">
+      {actionError && (
+        <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+          {actionError}
+        </div>
+      )}
       {/* KPI Strip */}
       <section aria-label="Taste profile metrics" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-5">
@@ -145,7 +174,7 @@ export function OverviewView({ data, onNavigate, onRefresh }: OverviewViewProps)
           <div>
             <h2 className="text-base font-semibold text-slate-900">Four-Step Neuro-Symbolic Pipeline</h2>
             <p className="mt-1 text-sm text-slate-600">
-              LLMs process raw code diffs and markdown prose at steps 1 and 3; taste-1 performs calibrated non-generative decisions at step 2.
+              LLMs process raw code diffs and markdown prose at steps 1 and 3; Taste performs calibrated non-generative decisions at step 2.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -199,7 +228,7 @@ export function OverviewView({ data, onNavigate, onRefresh }: OverviewViewProps)
             <div>
               <p className="text-xs font-medium text-slate-300">02. Decision Core</p>
               <h3 className="mt-1 text-sm font-semibold text-white">
-                <span className="font-mono tracking-normal mr-1">taste-1</span>Classifier
+                <span className="font-mono tracking-normal mr-1">Taste</span>Classifier
               </h3>
               <p className="mt-2 text-xs text-slate-300 leading-relaxed">
                 Neural salience intuition + symbolic taxonomy &amp; conflict check + continuous Meta-RL calibration.
